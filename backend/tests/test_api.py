@@ -1,6 +1,8 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.main import _trace_from_notification, app
+from helpers import requires_demo
 
 
 def test_health_does_not_expose_secrets() -> None:
@@ -65,6 +67,8 @@ def test_matrix_export_rejects_path_traversal_key() -> None:
     assert response.status_code in (400, 404)
 
 
+@pytest.mark.integration
+@requires_demo
 def test_location_search_returns_local_west_lake_candidates() -> None:
     with TestClient(app) as client:
         response = client.post(
@@ -165,6 +169,8 @@ def test_route_context_block_marks_interface_route_as_current() -> None:
     assert "断桥残雪" in text
     assert "1.02 km" in text
     assert "不要声称没有" in text
+@pytest.mark.integration
+@requires_demo
 
 
 def test_plan_route_closed_loop_keeps_single_start_marker() -> None:

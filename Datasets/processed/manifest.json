@@ -1,6 +1,6 @@
 {
   "dataset_name": "hangzhou_west_lake_walk",
-  "generated_at_utc": "2026-11-10T02:42:32.297138+00:00",
+  "generated_at_utc": "2026-12-01T10:40:55.497296+00:00",
   "source": "OpenStreetMap",
   "license": "ODbL",
   "attribution": "© OpenStreetMap contributors",
@@ -35,10 +35,20 @@
     ]
   },
   "require_poi_name": true,
-  "node_count": 15006,
-  "edge_count": 42224,
-  "raw_feature_count": 917,
-  "poi_count": 386,
+  "node_count": 15086,
+  "edge_count": 42410,
+  "component": {
+    "method": "largest_strongly_connected",
+    "nodes_before": 15086,
+    "nodes_after": 15086,
+    "edges_before": 42410,
+    "edges_after": 42410,
+    "removed_nodes": 0,
+    "removed_edges": 0,
+    "strongly_connected": true
+  },
+  "raw_feature_count": 918,
+  "poi_count": 385,
   "files": {
     "graphml": "raw/osm_graph.graphml",
     "network_geopackage": "processed/network.gpkg",

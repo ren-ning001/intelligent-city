@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import { Activity, Bot, Layers3, Map, PanelLeftOpen, Plus, X } from 'lucide-vue-next'
-import AgentPanel from './components/AgentPanel.vue'
 import FloatingPanel from './components/FloatingPanel.vue'
-import MapCanvas from './components/MapCanvas.vue'
 import PlannerPanel from './components/PlannerPanel.vue'
+
+const MapCanvas = defineAsyncComponent(() => import('./components/MapCanvas.vue'))
+const AgentPanel = defineAsyncComponent(() => import('./components/AgentPanel.vue'))
 import {
   getAgentSession,
   getAgentSessions,
@@ -19,8 +20,10 @@ import type {
   AlgorithmName,
   ChatMessage,
   ConversationSummary,
+  Coordinate,
   GeocodeResult,
   HealthStatus,
+  NetworkType,
   OptimizeResult,
   PoiFeature,
   PoiSearchResult,
@@ -32,6 +35,7 @@ import type {
 const WEST_LAKE = { latitude: 30.2525, longitude: 120.1552 }
 const health = ref<HealthStatus | null>(null)
 const route = ref<RouteResult | null>(null)
+const routeStopInfo = ref<GeocodeResult[]>([])
 const priorRoutes = ref<RouteResult[]>([])
 const pois = ref<PoiFeature[]>([])
 const poiLoaded = ref(false)
@@ -43,11 +47,13 @@ const selectedAlgorithm = ref<AlgorithmName | ''>('')
 const agentThinking = ref(false)
 const agentSteps = ref<AgentTrace[]>([])
 const plannerOpen = ref(true)
-const agentOpen = ref(true)
+// 窄屏下两个面板无法并排；默认先展示路线规划器，Agent 从底部按钮打开。
+const agentOpen = ref(window.innerWidth >= 900)
 const agentSessions = ref<ConversationSummary[]>([])
 const plannerPanel = ref<InstanceType<typeof PlannerPanel> | null>(null)
 const selectedPoi = ref<PoiFeature | null>(null)
 const toast = ref('')
+const dataWarningShown = ref(false)
 const storedSessionId = window.localStorage.getItem('zyourroad.session-id')
 const sessionId = ref(storedSessionId || `session-${crypto.randomUUID()}`)
 window.localStorage.setItem('zyourroad.session-id', sessionId.value)
@@ -87,6 +93,14 @@ const mapContext = computed(() => {
   return '自定义城市区域'
 })
 
+const demoOnly = computed(() => {
+  const demoReady = Boolean(health.value?.demo_cache?.ready)
+  const offlineReady = (health.value?.offline_regions ?? []).some(
+    (region) => region.available,
+  )
+  return demoReady && !offlineReady
+})
+
 function poiSourceLabel(source: PoiSearchResult['source'], agent = false) {
   const prefix = agent ? 'Agent · ' : ''
   if (source === 'demo-cache') return `${prefix}西湖演示缓存`
@@ -102,11 +116,58 @@ function showToast(message: string) {
   }, 3600)
 }
 
+async function searchPoisSafely(
+  center: { latitude: number; longitude: number },
+  categories: string[],
+) {
+  try {
+    return await searchPois(center, categories, 3000)
+  } catch {
+    // 周边 POI 只是地图增强；失败时仍要展示已算出的路线。
+    showToast('周边POI暂不可用，路线结果已保留')
+    return null
+  }
+}
+
+function applyPoiResult(result: PoiSearchResult | null) {
+  if (!result) return
+  pois.value = result.pois
+  poiLoaded.value = true
+  dataSource.value = poiSourceLabel(result.source)
+}
+
+let poiRequestToken = 0
+
+function resetPoiState() {
+  pois.value = []
+  poiLoaded.value = false
+  dataSource.value = ''
+}
+
+function loadPoisInBackground(
+  center: { latitude: number; longitude: number },
+  categories: string[],
+) {
+  const token = ++poiRequestToken
+  void searchPoisSafely(center, categories).then((result) => {
+    // 慢查询可能在用户已经重新规划后才返回，只接受最新一次结果。
+    if (token === poiRequestToken) applyPoiResult(result)
+  })
+}
+
 async function loadHealth() {
   try {
     health.value = await getHealth()
   } catch {
     health.value = null
+  }
+  if (health.value?.data_warnings?.length) {
+    if (!dataWarningShown.value) {
+      showToast(health.value.data_warnings[0]!)
+      dataWarningShown.value = true
+    }
+  } else if (health.value?.data_ready) {
+    dataWarningShown.value = false
   }
 }
 
@@ -125,9 +186,15 @@ async function handlePlan(payload: {
   points: GeocodeResult[]
   categories: string[]
   weight: WeightKind
+  closedLoop: boolean
+  networkType: NetworkType
+  stayMinutesPerStop: number
+  stayMinutes: number[]
+  maxDurationMin: number | null
 }) {
   if (payload.points.length < 2) return
   planning.value = true
+  resetPoiState()
   priorRoutes.value = []
   optimizeResult.value = null
   selectedAlgorithm.value = ''
@@ -144,14 +211,19 @@ async function handlePlan(payload: {
         payload.points.reduce((sum, point) => sum + point.longitude, 0)
         / payload.points.length,
     }
-    const [routeResult, poiResult] = await Promise.all([
-      planRoute(start, end, waypoints, { weight: payload.weight }),
-      searchPois(center, payload.categories, 3000),
-    ])
+    loadPoisInBackground(center, payload.categories)
+    const routeResult = await planRoute(start, end, waypoints, {
+      closedLoop: payload.closedLoop,
+      weight: payload.weight,
+      networkType: payload.networkType,
+      stayMinutes: payload.stayMinutes.slice(1),
+      stayMinutesPerStop: payload.stayMinutesPerStop,
+      maxDurationMin: payload.maxDurationMin,
+    })
+    routeStopInfo.value = payload.closedLoop && payload.points.length > 1
+      ? payload.points.slice(0, -1)
+      : [...payload.points]
     route.value = routeResult
-    pois.value = poiResult.pois
-    poiLoaded.value = true
-    dataSource.value = poiSourceLabel(poiResult.source)
   } catch (error) {
     showToast(error instanceof Error ? error.message : '路线规划失败')
   } finally {
@@ -162,11 +234,16 @@ async function handlePlan(payload: {
 async function handleOptimize(payload: {
   start: GeocodeResult
   attractions: GeocodeResult[]
+  networkType: NetworkType
   categories: string[]
+  stayMinutes: number[]
+  stayMinutesPerStop: number
+  maxDurationMin: number | null
   weight: WeightKind
   closedLoop: boolean
 }) {
   if (payload.attractions.length < 2) return
+  resetPoiState()
   optimizing.value = true
   selectedPoi.value = null
   try {
@@ -175,26 +252,35 @@ async function handleOptimize(payload: {
       latitude: points.reduce((sum, point) => sum + point.latitude, 0) / points.length,
       longitude: points.reduce((sum, point) => sum + point.longitude, 0) / points.length,
     }
-    const [result, poiResult] = await Promise.all([
-      optimizeRoute(
-        payload.start,
-        payload.attractions,
-        payload.start.display_name.split(',')[0] ?? '起点',
-        payload.attractions.map((point) => point.display_name.split(',')[0] ?? '景点'),
-        { weight: payload.weight, closedLoop: payload.closedLoop },
-      ),
-      searchPois(center, payload.categories, 3000),
-    ])
+    loadPoisInBackground(center, payload.categories)
+    const result = await optimizeRoute(
+      payload.start,
+      payload.attractions,
+      payload.start.display_name.split(',')[0] ?? '起点',
+      payload.attractions.map((point) => point.display_name.split(',')[0] ?? '景点'),
+      {
+        stayMinutes: payload.stayMinutes,
+        weight: payload.weight,
+        stayMinutesPerStop: payload.stayMinutesPerStop,
+        maxDurationMin: payload.maxDurationMin,
+        closedLoop: payload.closedLoop,
+        networkType: payload.networkType,
+      },
+    )
     optimizeResult.value = result
     priorRoutes.value = []
     const preferred = result.algorithms.find(
       (item) => item.algorithm === result.preferred_algorithm,
     ) ?? result.algorithms[0]
     selectedAlgorithm.value = preferred?.algorithm ?? ''
-    if (preferred) route.value = preferred.route
-    pois.value = poiResult.pois
-    poiLoaded.value = true
-    dataSource.value = poiSourceLabel(poiResult.source)
+    if (preferred) {
+      routeStopInfo.value = buildOptimizedStops(
+        payload.start,
+        payload.attractions,
+        preferred,
+      )
+      route.value = preferred.route
+    }
   } catch (error) {
     showToast(error instanceof Error ? error.message : '顺序优化失败')
   } finally {
@@ -204,11 +290,16 @@ async function handleOptimize(payload: {
 
 async function handleReplan(payload: {
   points: GeocodeResult[]
+  stayMinutesPerStop: number
+  stayMinutes: number[]
+  maxDurationMin: number | null
   categories: string[]
   weight: WeightKind
   closedLoop: boolean
+  networkType: NetworkType
 }) {
   if (payload.points.length < 2) return
+  resetPoiState()
   const previous = route.value
   planning.value = true
   selectedPoi.value = null
@@ -220,6 +311,11 @@ async function handleReplan(payload: {
     const waypoints = payload.closedLoop
       ? payload.points.slice(1)
       : payload.points.slice(1, -1)
+    const stayMinutes = payload.stayMinutes.slice(1)
+    if (payload.closedLoop && !samePoint(first, last)) {
+      // 闭环请求会在终点重复起点，为这个“返回起点”补一个 0 停留。
+      stayMinutes.push(0)
+    }
     const center = {
       latitude:
         payload.points.reduce((sum, point) => sum + point.latitude, 0)
@@ -228,22 +324,22 @@ async function handleReplan(payload: {
         payload.points.reduce((sum, point) => sum + point.longitude, 0)
         / payload.points.length,
     }
-    const [routeResult, poiResult] = await Promise.all([
-      planRoute(start, end, waypoints, {
-        weight: payload.weight,
-        closedLoop: payload.closedLoop,
-      }),
-      searchPois(center, payload.categories, 3000),
-    ])
+    loadPoisInBackground(center, payload.categories)
+    const routeResult = await planRoute(start, end, waypoints, {
+      weight: payload.weight,
+      closedLoop: payload.closedLoop,
+      networkType: payload.networkType,
+      stayMinutesPerStop: payload.stayMinutesPerStop,
+      stayMinutes,
+      maxDurationMin: payload.maxDurationMin,
+    })
     optimizeResult.value = null
     selectedAlgorithm.value = ''
     if (previous) {
       priorRoutes.value = [...priorRoutes.value, previous].slice(-5)
     }
+    routeStopInfo.value = [...payload.points]
     route.value = routeResult
-    pois.value = poiResult.pois
-    poiLoaded.value = true
-    dataSource.value = poiSourceLabel(poiResult.source)
   } catch (error) {
     showToast(error instanceof Error ? error.message : '仅保留地点规划失败')
   } finally {
@@ -256,6 +352,11 @@ function handleSelectAlgorithm(algorithm: AlgorithmName) {
   if (!selected) return
   priorRoutes.value = []
   selectedAlgorithm.value = algorithm
+  routeStopInfo.value = orderedRouteStopInfo(
+    selected.route.visited_points,
+    selected.names,
+    routeStopInfo.value,
+  )
   route.value = selected.route
 }
 
@@ -281,6 +382,7 @@ function createNewConversation() {
   messages.value = [{ ...welcomeMessage, id: `welcome-${crypto.randomUUID()}` }]
   agentSteps.value = []
   route.value = null
+  routeStopInfo.value = []
   priorRoutes.value = []
   optimizeResult.value = null
   selectedAlgorithm.value = ''
@@ -303,12 +405,17 @@ async function selectConversation(selectedSessionId: string, force = false) {
     }))
     if (!messages.value.length) messages.value = [{ ...welcomeMessage }]
     agentSteps.value = history.traces
-    route.value = null
+    route.value = history.route ?? null
+    routeStopInfo.value = [...(history.route_stops ?? [])]
     priorRoutes.value = []
     optimizeResult.value = null
     selectedAlgorithm.value = ''
     selectedPoi.value = null
-    dataSource.value = '历史对话'
+    if (history.poi_result) {
+      pois.value = history.poi_result.pois
+      poiLoaded.value = true
+      dataSource.value = poiSourceLabel(history.poi_result.source, true)
+    }
   } catch (error) {
     showToast(error instanceof Error ? error.message : '会话加载失败')
   }
@@ -324,21 +431,74 @@ function samePoint(
   )
 }
 
+function shortNameOf(point: GeocodeResult) {
+  return point.display_name.split(',')[0] ?? point.display_name
+}
+
+function buildOptimizedStops(
+  start: GeocodeResult,
+  attractions: GeocodeResult[],
+  preferred: OptimizeResult['algorithms'][number] | undefined,
+) {
+  const pool = [start, ...attractions]
+  if (!preferred?.route.visited_points.length) return pool
+  return orderedRouteStopInfo(
+    preferred.route.visited_points,
+    preferred.names,
+    pool,
+  )
+}
+
+function orderedRouteStopInfo(
+  points: Coordinate[],
+  names: string[],
+  pool: GeocodeResult[],
+) {
+  return points.map((point, index) => {
+    const name = index === 0
+      ? '起点'
+      : names[index - 1] ?? `地点${index + 1}`
+    const matched = pool.find((item) => samePoint(item, point))
+      ?? (index === 0
+        ? undefined
+        : pool.find((item) => shortNameOf(item) === names[index - 1]))
+    if (matched) return matched
+    return {
+      query: name,
+      display_name: name,
+      latitude: point.latitude,
+      longitude: point.longitude,
+    }
+  })
+}
+
 function buildRouteContext(): RouteContext | null {
   const current = route.value
   if (!current) return null
+  const stays = current.stay_minutes_by_stop ?? []
+  const plannerNames = plannerPanel.value?.routeNames?.() ?? []
   const stops = current.visited_points.map((point, index) => {
     const poi = pois.value.find((item) => samePoint(item, point))
     return {
       index: index + 1,
-      name: poi?.name ?? `地点${index + 1}`,
+      name: plannerNames[index] ?? poi?.name ?? `地点${index + 1}`,
       latitude: point.latitude,
       longitude: point.longitude,
+      stay_minutes:
+        index === 0
+          ? 0
+          : stays[index - 1] ?? current.stay_minutes_per_stop ?? 0,
     }
   })
   return {
     distance_m: current.distance_m,
     estimated_duration_min: current.estimated_duration_min,
+    stay_minutes_per_stop: current.stay_minutes_per_stop ?? 0,
+    stay_minutes_by_stop: stays,
+    total_duration_min:
+      current.total_duration_min ?? current.estimated_duration_min,
+    max_duration_min: current.max_duration_min ?? null,
+    within_budget: current.within_budget ?? null,
     network_type: current.network_type,
     weight: current.weight,
     closed_loop: current.closed_loop,
@@ -373,6 +533,7 @@ async function handleAgentMessage(message: string) {
       onMessage: (response) => {
         if (response.route) {
           route.value = response.route
+          routeStopInfo.value = [...(response.route_stops ?? [])]
           priorRoutes.value = []
           optimizeResult.value = null
           selectedAlgorithm.value = ''
@@ -483,10 +644,12 @@ onUnmounted(() => {
         :optimizing="optimizing"
         :route="route"
         :pois="pois"
+        :route-stop-info="routeStopInfo"
         :poi-count="poiLoaded ? pois.length : null"
         :data-source="dataSource"
         :comparison="optimizeResult"
         :selected-algorithm="selectedAlgorithm"
+        :demo-only="demoOnly"
         @plan="handlePlan"
         @optimize="handleOptimize"
         @replan="handleReplan"
@@ -539,6 +702,15 @@ onUnmounted(() => {
         <Activity :size="13" />
         {{ Object.keys(selectedPoi.categories).join(' · ') || 'OSM POI' }}
       </div>
+      <small v-if="selectedPoi.suggested_stay_minutes" class="poi-card__stay">
+        建议停留 {{ selectedPoi.suggested_stay_minutes }} 分钟
+        <template v-if="selectedPoi.opening_hours">
+          · {{ selectedPoi.opening_hours }}
+        </template>
+      </small>
+      <small v-if="selectedPoi.scenic_note" class="poi-card__stay">
+        {{ selectedPoi.scenic_note }}
+      </small>
       <small>
         {{ selectedPoi.latitude.toFixed(5) }},
         {{ selectedPoi.longitude.toFixed(5) }}

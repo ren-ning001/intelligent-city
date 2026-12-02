@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { GripHorizontal, Maximize2, Minus, PanelTopOpen, X } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -105,7 +105,69 @@ function restoreSavedRect() {
 }
 
 function bringToFront() {
-  zIndex.value = 1000 + Math.floor(performance.now())
+  // 以当前所有面板的最高层级为基准，保证刚打开或刚点击的窗口在最前。
+  const panels = Array.from(
+    document.querySelectorAll<HTMLElement>('.floating-panel'),
+  )
+  const top = panels.reduce((value, element) => {
+    const z = Number.parseInt(getComputedStyle(element).zIndex, 10)
+    return Number.isFinite(z) ? Math.max(value, z) : value
+  }, 21)
+  zIndex.value = Math.min(top + 1, 2147482000)
+}
+
+function overlaps(
+  first: { x: number; y: number; width: number; height: number },
+  second: { x: number; y: number; width: number; height: number },
+) {
+  return !(
+    first.x + first.width <= second.x
+    || second.x + second.width <= first.x
+    || first.y + first.height <= second.y
+    || second.y + second.height <= first.y
+  )
+}
+
+function separateFromPeers() {
+  if (!panel.value || maximized.value) return
+  const peers = Array.from(
+    document.querySelectorAll<HTMLElement>('.floating-panel'),
+  )
+    .filter((element) => element !== panel.value)
+    .map((element) => ({
+      x: element.offsetLeft,
+      y: element.offsetTop,
+      width: element.offsetWidth,
+      height: element.offsetHeight,
+    }))
+  if (!peers.length) return
+  const self = {
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+  }
+  if (!peers.some((peer) => overlaps(self, peer))) return
+  // 窄屏保存下来的左侧坐标带到宽屏后会压住规划器；优先回到 initialRight。
+  const candidates = [
+    ...(props.initialRight === undefined
+      ? []
+      : [window.innerWidth - props.initialRight - rect.width]),
+    rect.x,
+    props.initialX,
+  ]
+  for (const candidate of candidates) {
+    const x = Math.min(
+      Math.max(candidate, 10),
+      Math.max(10, window.innerWidth - rect.width - 10),
+    )
+    const next = { ...self, x }
+    if (!peers.some((peer) => overlaps(next, peer))) {
+      rect.x = x
+      saveRect()
+      return
+    }
+  }
 }
 
 function startDrag(event: PointerEvent) {
@@ -173,21 +235,50 @@ function onResize() {
     })
   } else {
     clampRect()
+    separateFromPeers()
   }
 }
 
 onMounted(() => {
   restoreSavedRect()
+  void nextTick(separateFromPeers)
   window.addEventListener('resize', onResize)
   if (panel.value) {
     resizeObserver = new ResizeObserver(([entry]) => {
       if (!entry || collapsed.value || maximized.value) return
-      rect.width = entry.contentRect.width
-      rect.height = entry.contentRect.height
+      // contentRect 不含边框，写回 rect 会让面板每次缩 2px；必须用边框盒尺寸。
+      const borderBox = entry.borderBoxSize?.[0]
+      const width = borderBox
+        ? borderBox.inlineSize
+        : entry.target.getBoundingClientRect().width
+      const height = borderBox
+        ? borderBox.blockSize
+        : entry.target.getBoundingClientRect().height
+      if (
+        Math.abs(width - rect.width) < 0.5 &&
+        Math.abs(height - rect.height) < 0.5
+      ) {
+        return
+      }
+      rect.width = width
+      rect.height = height
     })
     resizeObserver.observe(panel.value)
   }
 })
+
+// 从底部停靠按钮重新打开面板时，让新显示的窗口回到最前。
+watch(
+  () => props.open,
+  (open) => {
+    if (open) {
+      void nextTick(() => {
+        bringToFront()
+        separateFromPeers()
+      })
+    }
+  },
+)
 
 onBeforeUnmount(() => {
   saveRect()

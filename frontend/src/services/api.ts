@@ -72,6 +72,9 @@ export interface OptimizeOptions {
   weight?: WeightKind
   closedLoop?: boolean
   networkType?: NetworkType
+  stayMinutesPerStop?: number
+  stayMinutes?: number[]
+  maxDurationMin?: number | null
   searchRadiusM?: number
 }
 
@@ -92,6 +95,9 @@ export const optimizeRoute = (
       weight: options.weight ?? 'length',
       closed_loop: options.closedLoop ?? false,
       network_type: options.networkType ?? 'walk',
+      stay_minutes_per_stop: options.stayMinutesPerStop ?? 0,
+      stay_minutes: options.stayMinutes ?? null,
+      max_duration_min: options.maxDurationMin ?? null,
       search_radius_m: options.searchRadiusM ?? 5000,
     }),
   })
@@ -100,6 +106,9 @@ export interface PlanOptions {
   weight?: WeightKind
   closedLoop?: boolean
   networkType?: NetworkType
+  stayMinutesPerStop?: number
+  stayMinutes?: number[]
+  maxDurationMin?: number | null
   searchRadiusM?: number
 }
 
@@ -117,7 +126,10 @@ export const planRoute = (
       waypoints,
       network_type: options.networkType ?? 'walk',
       weight: options.weight ?? 'length',
+      stay_minutes: options.stayMinutes ?? null,
       closed_loop: options.closedLoop ?? false,
+      stay_minutes_per_stop: options.stayMinutesPerStop ?? 0,
+      max_duration_min: options.maxDurationMin ?? null,
       search_radius_m: options.searchRadiusM ?? 5000,
     }),
   })

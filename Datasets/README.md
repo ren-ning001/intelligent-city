@@ -152,6 +152,20 @@ python .\Datasets\prepare_offline_regions.py --region shanghai
 完整PBF通过Git LFS提交。运行时优先级为：西湖固定演示数据、可用的离线区域包、
 已有动态缓存、Overpass在线查询。
 
+如果 `git lfs pull` 或 Geofabrik 无法访问，可改用 OSM France 镜像下载同名文件；
+当前三个文件的实际大小约为北京 40 MB、上海 29 MB、浙江 95 MB：
+
+```bash
+for region in beijing shanghai zhejiang; do
+  curl -fL \
+    -o "Datasets/regions/$region/source/$region-latest.osm.pbf" \
+    "https://download.openstreetmap.fr/extracts/asia/china/$region-latest.osm.pbf"
+done
+```
+
+下载完成后执行 `--validate-only` 检查 PBF 头；真实的 `.osm.pbf` 应被识别为
+“OpenStreetMap Protocolbuffer Binary Format”，而不是 133 字节的 LFS 指针。
+
 ## 数据许可
 
 数据来源为 OpenStreetMap，发布地图或演示结果时标注：

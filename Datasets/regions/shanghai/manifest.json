@@ -1,10 +1,10 @@
 {
   "region_id": "shanghai",
   "name": "上海市",
-  "generated_at_utc": "2026-11-10T08:13:20.886433+00:00",
+  "generated_at_utc": "2026-12-02T03:06:14.797380+00:00",
   "mode": "full-pbf-with-on-demand-spatial-cache",
   "pbf": "regions/shanghai/source/shanghai-latest.osm.pbf",
-  "pbf_size_bytes": 26079230,
+  "pbf_size_bytes": 29901453,
   "bounds": [
     120.84,
     30.65,
@@ -18,15 +18,26 @@
   "sample_radius_m": 3000,
   "location_index": {
     "path": "regions/shanghai/processed/locations.csv",
-    "location_count": 78934,
+    "location_count": 81109,
     "region_id": "shanghai"
   },
   "sample_cache": {
     "cache_key": "fdd5239b81d6828342e6",
     "network_type": "walk",
-    "node_count": 7683,
-    "edge_count": 21668,
-    "poi_count": 243,
+    "speed_profile": "highway-speed-v1",
+    "node_count": 7698,
+    "edge_count": 21708,
+    "component": {
+      "method": "largest_strongly_connected",
+      "nodes_before": 7698,
+      "nodes_after": 7698,
+      "edges_before": 21708,
+      "edges_after": 21708,
+      "removed_nodes": 0,
+      "removed_edges": 0,
+      "strongly_connected": true
+    },
+    "poi_count": 242,
     "poi_source": "offline-region",
     "attribution": "© OpenStreetMap contributors"
   },

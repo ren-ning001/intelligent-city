@@ -10,12 +10,14 @@ import {
   MapPinned,
   RotateCcw,
   Sparkles,
+  Copy,
   X,
 } from 'lucide-vue-next'
 import type {
   AlgorithmName,
   Coordinate,
   GeocodeResult,
+  NetworkType,
   OptimizeResult,
   PoiFeature,
   RouteResult,
@@ -38,10 +40,12 @@ const props = defineProps<{
   optimizing?: boolean
   route: RouteResult | null
   pois?: PoiFeature[]
+  routeStopInfo?: GeocodeResult[]
   poiCount: number | null
   dataSource: string
   comparison?: OptimizeResult | null
   selectedAlgorithm?: AlgorithmName | ''
+  demoOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -49,6 +53,11 @@ const emit = defineEmits<{
     points: GeocodeResult[]
     categories: string[]
     weight: WeightKind
+    closedLoop: boolean
+    networkType: NetworkType
+    stayMinutesPerStop: number
+    stayMinutes: number[]
+    maxDurationMin: number | null
   }]
   optimize: [payload: {
     start: GeocodeResult
@@ -56,12 +65,20 @@ const emit = defineEmits<{
     categories: string[]
     weight: WeightKind
     closedLoop: boolean
+    networkType: NetworkType
+    stayMinutesPerStop: number
+    stayMinutes: number[]
+    maxDurationMin: number | null
   }]
   replan: [payload: {
     points: GeocodeResult[]
     categories: string[]
     weight: WeightKind
     closedLoop: boolean
+    networkType: NetworkType
+    stayMinutesPerStop: number
+    stayMinutes: number[]
+    maxDurationMin: number | null
   }]
   selectAlgorithm: [algorithm: AlgorithmName]
 }>()
@@ -79,6 +96,19 @@ interface RemovalStop {
 }
 
 const weight = ref<WeightKind>('length')
+const networkType = ref<NetworkType>('walk')
+const stayMinutes = ref(0)
+const stayOverrides = ref<Record<string, number>>({})
+const maxDurationInput = ref('')
+const storedVisitDate = window.localStorage.getItem('zyourroad.visit-date')
+const storedVisitStart = window.localStorage.getItem('zyourroad.visit-start')
+const visitDate = ref(storedVisitDate || localDateInput())
+const visitStart = ref(storedVisitStart || '09:00')
+watch([visitDate, visitStart], ([date, start]) => {
+  window.localStorage.setItem('zyourroad.visit-date', date)
+  window.localStorage.setItem('zyourroad.visit-start', start)
+})
+const copied = ref(false)
 const routeStops = ref<RemovalStop[]>([])
 const removedStopKeys = ref<string[]>([])
 const preserveRemoval = ref(false)
@@ -100,8 +130,335 @@ const selected = ref(['attraction', 'history', 'park'])
 const distance = computed(() =>
   props.route ? `${(props.route.distance_m / 1000).toFixed(2)} km` : '—',
 )
-const duration = computed(() =>
-  props.route ? `${Math.round(props.route.estimated_duration_min)} min` : '—',
+const timeLabel = computed(() => {
+  if ((props.route?.total_stay_minutes ?? 0) > 0) return '总时间'
+  if (props.route?.weight === 'time') return '预计时间'
+  const mode = props.route?.network_type ?? networkType.value
+  if (mode === 'bike') return '骑行时间'
+  if (mode === 'drive') return '驾车时间'
+  return '步行时间'
+})
+const duration = computed(() => {
+  const current = props.route
+  if (!current) return '—'
+  const minutes = current.total_duration_min ?? current.estimated_duration_min
+  return `${Math.round(minutes)} min`
+})
+const maxDuration = computed(() => {
+  const value = Number(maxDurationInput.value)
+  return Number.isFinite(value) && value > 0 ? value : null
+})
+const budgetText = computed(() => {
+  const current = props.route
+  if (!current?.max_duration_min) return ''
+  const total = current.total_duration_min ?? current.estimated_duration_min
+  if (current.within_budget === false) {
+    const over = current.over_budget_min
+      ?? Math.max(0, total - current.max_duration_min)
+    return `超出总时长上限 ${Math.round(over)} 分钟`
+  }
+  return `距总时长上限还剩 ${Math.max(
+    0,
+    Math.round(current.max_duration_min - total),
+  )} 分钟`
+})
+const budgetWarning = computed(() => props.route?.within_budget === false)
+const routeStayText = computed(() => {
+  const current = props.route
+  if (!current) return ''
+  const stays = current.stay_minutes_by_stop ?? []
+  if ((current.total_stay_minutes ?? 0) <= 0) return ''
+  if (stays.length) {
+    const uniform = stays.every(
+      (value) => Math.abs(value - stays[0]!) < 0.01,
+    )
+    if (uniform) {
+      return `含每站停留 ${Math.round(stays[0]!)} 分钟；分段时间为纯通行时间。`
+    }
+    return `含各景点停留共 ${Math.round(
+      current.total_stay_minutes ?? 0,
+    )} 分钟；分段时间为纯通行时间。`
+  }
+  if ((current.stay_minutes_per_stop ?? 0) > 0) {
+    return `含每站停留 ${current.stay_minutes_per_stop} 分钟；分段时间为纯通行时间。`
+  }
+  return ''
+})
+
+interface ClosureWarning {
+  key: string
+  name: string
+  message: string
+}
+
+type ScheduleState =
+  | 'open'
+  | 'closed'
+  | 'before-open'
+  | 'over-close'
+  | 'weekday-closed'
+  | 'unknown'
+  | 'return'
+
+interface ScheduleInfo {
+  opening_hours?: string | null
+  scenic_note?: string | null
+  suggested_stay_minutes?: number | null
+}
+
+interface ScheduleRow {
+  key: string
+  kind: 'start' | 'stop' | 'return'
+  name: string
+  arrival: number
+  stay: number
+  departure: number
+  info?: ScheduleInfo
+  state: ScheduleState
+  stateText: string
+  warning?: string
+}
+
+const WEEKDAY_TEXT = ['', '一', '二', '三', '四', '五', '六', '日']
+
+function assessSchedule(
+  info: ScheduleInfo | undefined,
+  weekday: number | null,
+  arrival: number,
+  stay: number,
+  name: string,
+  verb: '出发' | '到达',
+) {
+  if (!info) {
+    return { state: 'unknown' as const, stateText: '未收录' }
+  }
+  const closedDays = parseClosedWeekdays(info.scenic_note)
+  if (weekday !== null && closedDays.includes(weekday)) {
+    return {
+      state: 'weekday-closed' as const,
+      stateText: `周${WEEKDAY_TEXT[weekday]}闭馆`,
+      warning: `${name} 周${WEEKDAY_TEXT[weekday]}闭馆，计划 ${formatClock(arrival)} ${verb}。`,
+    }
+  }
+  const range = parseOpeningRange(info.opening_hours)
+  if (!range) {
+    if (info.opening_hours?.includes('全天')) {
+      return { state: 'open' as const, stateText: '全天开放' }
+    }
+    return { state: 'unknown' as const, stateText: '时间未收录' }
+  }
+  if (arrival < range.open) {
+    return {
+      state: 'before-open' as const,
+      stateText: '未开放',
+      warning: `${name} 计划 ${formatClock(arrival)} ${verb}，${info.opening_hours} 才开放。`,
+    }
+  }
+  if (arrival >= range.close) {
+    return {
+      state: 'closed' as const,
+      stateText: '已闭馆',
+      warning: `${name} 计划 ${formatClock(arrival)} ${verb}，已闭馆（${info.opening_hours}）。`,
+    }
+  }
+  if (stay > 0 && arrival + stay > range.close) {
+    return {
+      state: 'over-close' as const,
+      stateText: '超出闭馆',
+      warning: `${name} 计划游览到 ${formatClock(arrival + stay)}，超过闭馆时间 ${formatClock(range.close)}。`,
+    }
+  }
+  return { state: 'open' as const, stateText: '开放' }
+}
+
+const scheduleRows = computed<ScheduleRow[]>(() => {
+  const current = props.route
+  if (!current || !visitStart.value) return []
+  const startMinutes = parseClock(visitStart.value)
+  if (startMinutes === null) return []
+  const weekday = isoWeekday(visitDate.value)
+  const names = currentStopNames(current)
+  const stays = current.stay_minutes_by_stop ?? []
+  const stops = current.visited_points.slice(1)
+  const rows: ScheduleRow[] = []
+  const origin = current.visited_points[0]
+  const originName = names[0] ?? '起点'
+  if (origin) {
+    const info = findStayInfo(origin, originName)
+    const assessment = assessSchedule(
+      info,
+      weekday,
+      startMinutes,
+      0,
+      originName,
+      '出发',
+    )
+    rows.push({
+      key: 'start',
+      kind: 'start',
+      name: originName,
+      arrival: startMinutes,
+      stay: 0,
+      departure: startMinutes,
+      info,
+      ...assessment,
+    })
+  }
+  let elapsed = 0
+  for (let index = 0; index < stops.length; index += 1) {
+    const segment = current.segments[index]
+    if (!segment) break
+    elapsed += segment.duration_min ?? 0
+    const arrival = startMinutes + elapsed
+    const stay = stays[index] ?? current.stay_minutes_per_stop ?? 0
+    const name = names[index + 1] ?? `地点${index + 2}`
+    const info = findStayInfo(stops[index]!, name)
+    const assessment = assessSchedule(info, weekday, arrival, stay, name, '到达')
+    rows.push({
+      key: `stop-${index}`,
+      kind: 'stop',
+      name,
+      arrival,
+      stay,
+      departure: arrival + stay,
+      info,
+      ...assessment,
+    })
+    elapsed += stay
+  }
+  if (current.closed_loop || isClosedRoute.value) {
+    const returnSegment = current.segments[stops.length]
+    if (returnSegment) {
+      const arrival = startMinutes + elapsed + (returnSegment.duration_min ?? 0)
+      rows.push({
+        key: 'return',
+        kind: 'return',
+        name: `返回 ${originName}`,
+        arrival,
+        stay: 0,
+        departure: arrival,
+        state: 'return',
+        stateText: '返程',
+      })
+    }
+  }
+  return rows
+})
+
+const closureWarnings = computed<ClosureWarning[]>(() =>
+  scheduleRows.value
+    .filter((row): row is ScheduleRow & { warning: string } => Boolean(row.warning))
+    .map((row) => ({
+      key: row.key,
+      name: row.name,
+      message: row.warning,
+    })),
+)
+
+const scheduleSummary = computed(() => {
+  const current = props.route
+  const rows = scheduleRows.value
+  if (!current || !rows.length) return ''
+  const end = rows[rows.length - 1]!.departure
+  return `预计 ${formatClock(end)} 结束 · 总时长 ${Math.round(
+    current.total_duration_min ?? current.estimated_duration_min,
+  )} 分钟`
+})
+
+function scheduleTime(row: ScheduleRow) {
+  if (row.kind === 'start') return `${formatClock(row.arrival)} 出发`
+  if (row.kind === 'return') return `${formatClock(row.arrival)} 返程`
+  return `${formatClock(row.arrival)} → ${formatClock(row.departure)}`
+}
+
+function scheduleStay(row: ScheduleRow) {
+  return row.stay > 0 ? `${Math.round(row.stay)} 分钟` : '—'
+}
+
+function scheduleSuggestion(row: ScheduleRow) {
+  if (row.kind !== 'stop' || !row.info?.suggested_stay_minutes) return ''
+  const suggested = Math.round(row.info.suggested_stay_minutes)
+  return suggested !== Math.round(row.stay) ? `建议 ${suggested}` : ''
+}
+
+function scheduleText(row: ScheduleRow) {
+  if (row.kind === 'start') return `${row.name} ${formatClock(row.arrival)} 出发`
+  if (row.kind === 'return') return `${row.name} ${formatClock(row.arrival)} 返程`
+  const stay = row.stay > 0 ? `，停留 ${Math.round(row.stay)} 分钟` : ''
+  return `${row.name} ${formatClock(row.arrival)} 到达${stay}，${formatClock(
+    row.departure,
+  )} 离开（${row.stateText}）`
+}
+
+
+function findStayInfo(point: Coordinate, name: string) {
+  return activePoints.value.find((item) => sameCoordinate(item, point))
+    ?? props.routeStopInfo?.find((item) => sameCoordinate(item, point))
+    ?? props.pois?.find((item) => sameCoordinate(item, point))
+    ?? activePoints.value.find((item) => shortName(item) === name)
+    ?? props.routeStopInfo?.find((item) => shortName(item) === name)
+    ?? props.pois?.find((item) => item.name === name)
+}
+
+function parseClock(value: string): number | null {
+  const match = value.match(/^(\d{1,2}):(\d{2})$/)
+  if (!match) return null
+  const hours = Number(match[1])
+  const minutes = Number(match[2])
+  if (hours > 23 || minutes > 59) return null
+  return hours * 60 + minutes
+}
+
+function formatClock(value: number): string {
+  const normalized = ((Math.round(value) % 1440) + 1440) % 1440
+  const hours = Math.floor(normalized / 60).toString().padStart(2, '0')
+  const minutes = (normalized % 60).toString().padStart(2, '0')
+  return `${hours}:${minutes}`
+}
+
+function isoWeekday(value: string): number | null {
+  if (!value) return null
+  const date = new Date(`${value}T12:00:00`)
+  if (Number.isNaN(date.getTime())) return null
+  const day = date.getDay()
+  return day === 0 ? 7 : day
+}
+
+function parseClosedWeekdays(note?: string | null): number[] {
+  const map: Record<string, number> = {
+    一: 1,
+    二: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    日: 7,
+    天: 7,
+  }
+  const result: number[] = []
+  for (const match of (note ?? '').matchAll(/周([一二三四五六日天])闭馆/g)) {
+    const day = map[match[1]!]
+    if (day && !result.includes(day)) result.push(day)
+  }
+  return result
+}
+
+function parseOpeningRange(value?: string | null) {
+  if (!value || value.includes('全天')) return null
+  const match = value.match(/(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})/)
+  if (!match) return null
+  return {
+    open: Number(match[1]) * 60 + Number(match[2]),
+    close: Number(match[3]) * 60 + Number(match[4]),
+  }
+}
+
+function localDateInput(date = new Date()) {
+  const offset = date.getTimezoneOffset()
+  return new Date(date.getTime() - offset * 60000).toISOString().slice(0, 10)
+}
+const transportUnavailable = computed(
+  () => Boolean(props.demoOnly) && networkType.value !== 'walk',
 )
 const activePoints = computed(() =>
   mode.value === 'endpoints'
@@ -110,6 +467,52 @@ const activePoints = computed(() =>
       )
     : places.value,
 )
+const stayConfigPoints = computed(() => {
+  const points = activePoints.value
+  if (points.length < 2) return []
+  const first = points[0]!
+  return points.slice(1).filter((point) => !sameCoordinate(point, first))
+})
+
+function stayKey(point: Coordinate) {
+  return `${point.latitude.toFixed(6)},${point.longitude.toFixed(6)}`
+}
+
+function effectiveStay(point: Coordinate) {
+  const value = stayOverrides.value[stayKey(point)]
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : normalizedStayMinutes()
+}
+
+function setStay(point: Coordinate, event: Event) {
+  const input = event.target as HTMLInputElement
+  const key = stayKey(point)
+  if (input.value.trim() === '') {
+    const next = { ...stayOverrides.value }
+    delete next[key]
+    stayOverrides.value = next
+    return
+  }
+  const value = Number(input.value)
+  if (!Number.isFinite(value)) return
+  stayOverrides.value = {
+    ...stayOverrides.value,
+    [key]: Math.min(1440, Math.max(0, value)),
+  }
+}
+
+function applyStaySuggestion(point: GeocodeResult) {
+  const suggested = point.suggested_stay_minutes
+  if (!suggested) return
+  const key = stayKey(point)
+  if (stayOverrides.value[key] !== undefined) return
+  stayOverrides.value = { ...stayOverrides.value, [key]: suggested }
+}
+
+function resetStayOverrides() {
+  stayOverrides.value = {}
+}
 const canSubmit = computed(() =>
   mode.value === 'endpoints'
     ? Boolean(start.value && end.value)
@@ -174,22 +577,36 @@ function buildRouteStops(current: RouteResult | null): RemovalStop[] {
   } else {
     names = unique.map((point, index) => {
       const matched = activePoints.value.find((item) => sameCoordinate(item, point))
+        ?? props.routeStopInfo?.find((item) => sameCoordinate(item, point))
       if (matched) return shortName(matched)
       const poi = props.pois?.find((item) => sameCoordinate(item, point))
       return poi?.name ?? `地点${index + 1}`
     })
   }
 
-  return unique.map((point, index) => ({
-    point: {
-      query: names[index]!,
-      display_name: names[index]!,
-      latitude: point.latitude,
-      longitude: point.longitude,
-    },
-    name: names[index]!,
-    key: `${index}-${point.latitude.toFixed(6)}-${point.longitude.toFixed(6)}`,
-  }))
+  return unique.map((point, index) => {
+    const active = activePoints.value.find((item) => sameCoordinate(item, point))
+      ?? props.routeStopInfo?.find((item) => sameCoordinate(item, point))
+    const poi = active
+      ? undefined
+      : props.pois?.find((item) => sameCoordinate(item, point))
+    const name = names[index]!
+    return {
+      point: {
+        query: active?.query ?? poi?.name ?? name,
+        display_name: active?.display_name ?? poi?.name ?? name,
+        latitude: point.latitude,
+        longitude: point.longitude,
+        suggested_stay_minutes:
+          active?.suggested_stay_minutes ?? poi?.suggested_stay_minutes,
+        opening_hours: active?.opening_hours ?? poi?.opening_hours,
+        scenic_area: active?.scenic_area ?? poi?.scenic_area,
+        scenic_note: active?.scenic_note ?? poi?.scenic_note,
+      },
+      name,
+      key: `${index}-${point.latitude.toFixed(6)}-${point.longitude.toFixed(6)}`,
+    }
+  })
 }
 
 const remainingStops = computed(() =>
@@ -252,6 +669,14 @@ function applyRemoval() {
     categories: selected.value.length ? selected.value : ['attraction'],
     weight: weight.value,
     closedLoop: closed,
+    networkType: networkType.value,
+    stayMinutesPerStop: normalizedStayMinutes(),
+    stayMinutes: points.map((point, index) =>
+      index === 0 || sameCoordinate(point, points[0]!)
+        ? 0
+        : effectiveStay(point),
+    ),
+    maxDurationMin: maxDuration.value,
   })
   // If the request fails, the route watcher never consumes the flag. Clear it
   // later so a future external plan does not skip rebuilding the base list.
@@ -271,6 +696,17 @@ function sameCoordinate(first: Coordinate, second: Coordinate) {
   )
 }
 
+
+function networkLabel(value: NetworkType | undefined) {
+  if (value === 'bike') return '骑行'
+  if (value === 'drive') return '驾车'
+  return '步行'
+}
+
+function normalizedStayMinutes() {
+  const value = Number(stayMinutes.value)
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
 function addUnique(target: GeocodeResult[], location: GeocodeResult) {
   if (!target.some((item) => sameLocation(item, location))) target.push(location)
 }
@@ -291,10 +727,12 @@ function clearEndpoint(kind: 'start' | 'end') {
 
 function addWaypoint(location: GeocodeResult) {
   addUnique(waypoints.value, location)
+  applyStaySuggestion(location)
 }
 
 function addPlace(location: GeocodeResult) {
   addUnique(places.value, location)
+  applyStaySuggestion(location)
 }
 
 function addPoi(poi: PoiFeature) {
@@ -303,9 +741,22 @@ function addPoi(poi: PoiFeature) {
     display_name: poi.name,
     latitude: poi.latitude,
     longitude: poi.longitude,
+    suggested_stay_minutes: poi.suggested_stay_minutes,
+    opening_hours: poi.opening_hours,
+    scenic_area: poi.scenic_area,
+    scenic_note: poi.scenic_note,
   }
   if (mode.value === 'places') addPlace(location)
   else addWaypoint(location)
+}
+
+function selectStart(location: GeocodeResult) {
+  start.value = location
+}
+
+function selectEnd(location: GeocodeResult) {
+  end.value = location
+  applyStaySuggestion(location)
 }
 
 function movePoint(list: GeocodeResult[], index: number, direction: -1 | 1) {
@@ -388,8 +839,108 @@ function exportGpx() {
   )
 }
 
+function summaryText() {
+  const current = props.route
+  if (!current) return ''
+  const names = currentStopNames(current)
+  const closed = current.closed_loop || isClosedRoute.value
+  const segments = current.segments.map((segment) =>
+    segmentText(segment.index, segment.distance_m, segment.duration_min),
+  )
+  const stays = current.stay_minutes_by_stop ?? []
+  const uniformStay = stays.length > 0
+    && stays.every((value) => Math.abs(value - stays[0]!) < 0.01)
+  const stayLines = stays.length
+    ? uniformStay
+      ? [`每站停留：${Math.round(stays[0]!)} 分钟`]
+      : [
+          `各站停留：${stays
+            .map((value, index) =>
+              `${names[index + 1] ?? `地点${index + 2}`} ${Math.round(value)} 分钟`,
+            )
+            .join('、')}`,
+        ]
+    : [`每站停留：${Math.round(current.stay_minutes_per_stop ?? 0)} 分钟`]
+  return [
+    'ZYourRoad 路线摘要',
+    `出行方式：${networkLabel(current.network_type)}`,
+    `优化口径：${current.weight === 'time' ? '时间优先' : '距离优先'}`,
+    `行程模型：${closed ? '闭环' : '开放'}`,
+    `总距离：${(current.distance_m / 1000).toFixed(2)} km`,
+    `纯通行时间：${Math.round(current.estimated_duration_min)} 分钟`,
+    ...stayLines,
+    `总时长：${Math.round(
+      current.total_duration_min ?? current.estimated_duration_min,
+    )} 分钟`,
+    ...(current.max_duration_min
+      ? [
+          `总时长上限：${Math.round(current.max_duration_min)} 分钟；${
+            current.within_budget === false
+              ? `超出 ${Math.round(current.over_budget_min ?? 0)} 分钟`
+              : '在预算内'
+          }`,
+        ]
+      : []),
+    ...(scheduleRows.value.length
+      ? ['游览时刻表：', ...scheduleRows.value.map(scheduleText)]
+      : []),
+    ...closureWarnings.value.map((warning) => `开放提示：${warning.message}`),
+    `顺序：${names.join(' → ')}`,
+    ...(segments.length ? ['分段：', ...segments] : []),
+  ].join('\n')
+}
+
+function currentStopNames(current: RouteResult): string[] {
+  const unique: Coordinate[] = []
+  current.visited_points.forEach((point) => {
+    const previous = unique[unique.length - 1]
+    if (!previous || !sameCoordinate(previous, point)) unique.push(point)
+  })
+  if (
+    unique.length > 1
+    && sameCoordinate(unique[0]!, unique[unique.length - 1]!)
+  ) {
+    unique.pop()
+  }
+  return unique.map((point, index) => {
+    const stop = routeStops.value.find((item) => sameCoordinate(item.point, point))
+    if (stop) return stop.name
+    const matched = activePoints.value.find((item) => sameCoordinate(item, point))
+      ?? props.routeStopInfo?.find((item) => sameCoordinate(item, point))
+    if (matched) return shortName(matched)
+    const poi = props.pois?.find((item) => sameCoordinate(item, point))
+    return poi?.name ?? `地点${index + 1}`
+  })
+}
+
+async function copySummary() {
+  const text = summaryText()
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    area.remove()
+  }
+  copied.value = true
+  window.setTimeout(() => {
+    copied.value = false
+  }, 1600)
+}
+
 function submitOptimize() {
-  if (!canOptimize.value || props.loading || props.optimizing) return
+  if (
+    !canOptimize.value
+    || props.loading
+    || props.optimizing
+    || transportUnavailable.value
+  ) return
   const selection = optimizeSelection.value
   if (!selection) return
   const closedLoop = (mode.value === 'places' && returnToStart.value)
@@ -402,24 +953,41 @@ function submitOptimize() {
     attractions: selection.attractions,
     categories: selected.value.length ? selected.value : ['attraction'],
     weight: weight.value,
+    stayMinutesPerStop: normalizedStayMinutes(),
+    stayMinutes: selection.attractions.map((point) => effectiveStay(point)),
+    maxDurationMin: maxDuration.value,
     closedLoop,
+    networkType: networkType.value,
   })
 }
 
 function submit() {
-  if (!canSubmit.value || props.loading) return
+  if (!canSubmit.value || props.loading || transportUnavailable.value) return
   const points = [...activePoints.value]
   if (mode.value === 'places' && returnToStart.value && points[0]) {
     points.push(points[0])
   }
   emit('plan', {
+    stayMinutes: points.map((point, index) =>
+      index === 0 || sameCoordinate(point, points[0]!)
+        ? 0
+        : effectiveStay(point),
+    ),
+    stayMinutesPerStop: normalizedStayMinutes(),
+    maxDurationMin: maxDuration.value,
     points,
     categories: selected.value.length ? selected.value : ['attraction'],
+    networkType: networkType.value,
     weight: weight.value,
+    closedLoop: mode.value === 'places' && returnToStart.value,
   })
 }
 
-defineExpose({ addPoi })
+function exposedRouteNames() {
+  return props.route ? currentStopNames(props.route) : []
+}
+
+defineExpose({ addPoi, routeNames: exposedRouteNames })
 </script>
 
 <template>
@@ -464,7 +1032,7 @@ defineExpose({ addPoi })
           :key="`start-${startKey}`"
           icon="pin"
           placeholder="搜索并选择起点"
-          @select="start = $event"
+          @select="selectStart"
         />
         <div v-if="start" class="selected-location">
           <span>{{ shortName(start) }}</span>
@@ -480,7 +1048,7 @@ defineExpose({ addPoi })
           :key="`end-${endKey}`"
           icon="pin"
           placeholder="搜索并选择终点"
-          @select="end = $event"
+          @select="selectEnd"
         />
         <div v-if="end" class="selected-location selected-location--end">
           <span>{{ shortName(end) }}</span>
@@ -585,6 +1153,42 @@ defineExpose({ addPoi })
     </div>
 
     <div class="weight-section">
+      <span class="field-label">出行方式</span>
+      <div class="weight-toggle weight-toggle--three">
+        <button
+          type="button"
+          :class="{ active: networkType === 'walk' }"
+          @click="networkType = 'walk'"
+        >
+          步行
+        </button>
+        <button
+          type="button"
+          :class="{ active: networkType === 'bike' }"
+          @click="networkType = 'bike'"
+        >
+          骑行
+        </button>
+        <button
+          type="button"
+          :class="{ active: networkType === 'drive' }"
+          @click="networkType = 'drive'"
+        >
+          驾车
+        </button>
+      </div>
+      <p class="optimize-hint">
+        {{
+          transportUnavailable
+            ? '当前只有西湖步行演示数据；恢复北京、上海或浙江离线包后会自动启用骑行和驾车。'
+            : networkType === 'walk'
+              ? '西湖演示数据包含完整步行路网。'
+              : '骑行/驾车会使用离线城市包或在线 OSM 数据，首次可能较慢。'
+        }}
+      </p>
+    </div>
+
+    <div class="weight-section">
       <span class="field-label">路线代价口径</span>
       <div class="weight-toggle">
         <button
@@ -611,34 +1215,132 @@ defineExpose({ addPoi })
       </p>
     </div>
 
-    <button class="plan-button" type="button" :disabled="loading || !canSubmit" @click="submit">
+    <div class="weight-section">
+      <span class="field-label">停留与预算</span>
+      <div class="stay-grid">
+        <label>
+          <span>每站停留（分钟）</span>
+          <input
+            v-model.number="stayMinutes"
+            type="number"
+            min="0"
+            step="5"
+          />
+        </label>
+        <label>
+          <span>总时长上限（分钟）</span>
+          <input
+            v-model="maxDurationInput"
+            type="number"
+            min="1"
+            step="10"
+            placeholder="不限"
+          />
+        </label>
+      </div>
+      <p class="optimize-hint">
+        总时长 = 路网通行时间 + 每站停留时间；总时长上限留空表示不限。
+      </p>
+      <div v-if="stayConfigPoints.length" class="stay-config">
+        <div class="stay-config__head">
+          <span>各景点停留</span>
+          <button type="button" @click="resetStayOverrides">
+            全部使用统一值
+          </button>
+        </div>
+        <label
+          v-for="point in stayConfigPoints"
+          :key="stayKey(point)"
+          class="stay-config__row"
+          :title="point.scenic_note || undefined"
+        >
+          <span class="stay-config__name">{{ shortName(point) }}</span>
+          <small
+            v-if="
+              point.suggested_stay_minutes
+                || point.opening_hours
+                || point.scenic_note
+            "
+          >
+            <template v-if="point.suggested_stay_minutes">
+              建议 {{ point.suggested_stay_minutes }} 分钟
+            </template>
+            <template v-if="point.opening_hours">
+              · {{ point.opening_hours }}
+            </template>
+            <template v-if="point.scenic_note">
+              · {{ point.scenic_note }}
+            </template>
+          </small>
+          <input
+            type="number"
+            min="0"
+            max="1440"
+            step="5"
+            :value="effectiveStay(point)"
+            @change="setStay(point, $event)"
+          />
+        </label>
+        <p class="optimize-hint">
+          未单独设置的景点使用上方统一值；修改后重新规划生效。
+        </p>
+      </div>
+    </div>
+
+    <div class="weight-section">
+      <span class="field-label">游览时间</span>
+      <div class="stay-grid">
+        <label>
+          <span>游览日期</span>
+          <input v-model="visitDate" type="date" />
+        </label>
+        <label>
+          <span>开始时间</span>
+          <input v-model="visitStart" type="time" />
+        </label>
+      </div>
+      <p class="optimize-hint">
+        用于检查景点开放时间和周几闭馆；只做提示，不会拒绝路线。
+      </p>
+    </div>
+
+    <button
+      class="plan-button"
+      type="button"
+      :disabled="loading || !canSubmit || transportUnavailable"
+      @click="submit"
+    >
       <span class="button-shine" />
       <Sparkles v-if="!loading" :size="18" />
       <span v-else class="spinner" />
       {{
         loading
           ? '正在穿行真实路网…'
-          : canSubmit
-            ? `连接 ${activePoints.length} 个地点`
-            : mode === 'places'
-              ? '请至少选择2个地点'
-              : '请选择起点和终点'
+          : transportUnavailable
+            ? '当前仅有步行演示数据'
+            : canSubmit
+              ? `连接 ${activePoints.length} 个地点`
+              : mode === 'places'
+                ? '请至少选择2个地点'
+                : '请选择起点和终点'
       }}
     </button>
 
     <button
       class="optimize-button"
       type="button"
-      :disabled="props.loading || props.optimizing || !canOptimize"
+      :disabled="props.loading || props.optimizing || !canOptimize || transportUnavailable"
       @click="submitOptimize"
     >
       <span v-if="props.optimizing" class="spinner spinner--blue" />
       {{
         props.optimizing
           ? '正在计算代价矩阵…'
-          : canOptimize
-            ? '优化访问顺序'
-            : '优化需要起点和2至15个景点'
+          : transportUnavailable
+            ? '骑行/驾车需要离线或在线数据'
+            : canOptimize
+              ? '优化访问顺序'
+              : '优化需要起点和2至15个景点'
       }}
     </button>
     <p class="optimize-hint">
@@ -654,6 +1356,7 @@ defineExpose({ addPoi })
     <div v-if="comparison?.algorithms.length" class="comparison">
       <div class="comparison-head">
         <span>
+          {{ networkLabel(comparison.network_type) }} ·
           {{ comparison.weight === 'time' ? '时间口径' : '距离口径' }}
           · {{ comparison.closed_loop ? '闭环' : '开放' }}
         </span>
@@ -662,6 +1365,18 @@ defineExpose({ addPoi })
           {{ comparison.matrix_elapsed_ms.toFixed(0) }} ms
         </span>
       </div>
+      <p
+        v-if="comparison.stay_minutes_per_stop || comparison.max_duration_min"
+        class="optimize-hint"
+      >
+        每站停留 {{ comparison.stay_minutes_per_stop ?? 0 }} 分钟
+        <template v-if="comparison.max_duration_min">
+          ，总时长上限 {{ comparison.max_duration_min }} 分钟
+        </template>
+        <template v-if="comparison.within_budget === false">
+          ；最优方案超出 {{ (comparison.over_budget_min ?? 0).toFixed(0) }} 分钟
+        </template>
+      </p>
       <button
         v-for="item in comparison.algorithms"
         :key="item.algorithm"
@@ -675,6 +1390,18 @@ defineExpose({ addPoi })
         <span>{{ item.elapsed_ms.toFixed(1) }} ms</span>
         <span>Gap {{ formatGap(item.gap_percent) }}</span>
         <small>{{ item.names.join(' → ') }}</small>
+        <small
+          v-if="
+            (comparison.stay_minutes_per_stop || comparison.max_duration_min)
+            && item.total_duration_min !== null
+            && item.total_duration_min !== undefined
+          "
+        >
+          含停留总时长 {{ item.total_duration_min.toFixed(0) }} min
+          <template v-if="item.within_budget === false">
+            · 超出上限 {{ (item.over_budget_min ?? 0).toFixed(0) }} 分钟
+          </template>
+        </small>
         <small v-if="item.improvement_percent !== null">
           2-opt 改进 {{ item.improvement_percent.toFixed(2) }}%
         </small>
@@ -705,6 +1432,9 @@ defineExpose({ addPoi })
         <button type="button" @click="exportGpx">
           <Download :size="11" />路线 GPX
         </button>
+        <button type="button" @click="copySummary">
+          <Copy :size="11" />{{ copied ? '已复制' : '复制摘要' }}
+        </button>
       </div>
     </div>
 
@@ -714,7 +1444,7 @@ defineExpose({ addPoi })
         <strong>{{ distance }}</strong>
       </div>
       <div class="metric-card">
-        <span>{{ route?.weight === 'time' ? '预计时间' : '步行时间' }}</span>
+        <span>{{ timeLabel }}</span>
         <strong>{{ duration }}</strong>
       </div>
       <div class="metric-card">
@@ -723,15 +1453,73 @@ defineExpose({ addPoi })
       </div>
     </div>
 
+    <div v-if="scheduleRows.length" class="schedule-section">
+      <div class="schedule-head">
+        <span>游览时刻表</span>
+        <small>{{ isClosedRoute ? '闭环' : '开放' }} · 按纯通行时间与逐站停留估算</small>
+      </div>
+      <div class="schedule-table">
+        <div class="schedule-row schedule-row--head">
+          <span>站点</span>
+          <span>时间</span>
+          <span>停留</span>
+          <span>状态</span>
+        </div>
+        <div
+          v-for="row in scheduleRows"
+          :key="row.key"
+          class="schedule-row"
+          :class="[`schedule-row--${row.kind}`, `schedule-state--${row.state}`]"
+        >
+          <span
+            class="schedule-name"
+            :title="row.info?.scenic_note ?? row.info?.opening_hours ?? undefined"
+          >
+            {{ row.name }}
+            <small v-if="row.info?.opening_hours">
+              {{ row.info.opening_hours }}
+            </small>
+          </span>
+          <span>{{ scheduleTime(row) }}</span>
+          <span class="schedule-stay">
+            {{ scheduleStay(row) }}
+            <small v-if="scheduleSuggestion(row)">
+              {{ scheduleSuggestion(row) }}
+            </small>
+          </span>
+          <span class="schedule-state">{{ row.stateText }}</span>
+        </div>
+      </div>
+      <p class="schedule-summary">{{ scheduleSummary }}</p>
+    </div>
+
     <ol v-if="route?.segments.length" class="segment-list">
       <li v-for="segment in route.segments" :key="segment.index">
         {{ segmentText(segment.index, segment.distance_m, segment.duration_min) }}
       </li>
     </ol>
 
+    <p v-if="budgetText" class="optimize-hint" :class="{ 'budget-warning': budgetWarning }">
+      {{ budgetText }}
+    </p>
+    <p v-if="routeStayText" class="optimize-hint">
+      {{ routeStayText }}
+    </p>
+
+    <div v-if="closureWarnings.length" class="closure-warning">
+      <strong>开放时间提示</strong>
+      <p v-for="warning in closureWarnings" :key="warning.key">
+        {{ warning.message }}
+      </p>
+      <small>提示不会阻止路线规划，可继续前往或调整日期、开始时间和停留时间。</small>
+    </div>
+
     <div v-if="route && !comparison" class="export-row">
       <button type="button" @click="exportGeoJson">
         <Download :size="11" />路线 GeoJSON
+      </button>
+      <button type="button" @click="copySummary">
+        <Copy :size="11" />{{ copied ? '已复制' : '复制摘要' }}
       </button>
       <button type="button" @click="exportGpx">
         <Download :size="11" />路线 GPX
@@ -1138,6 +1926,277 @@ h1 {
   background: rgba(77, 107, 254, 0.045);
 }
 
+.stay-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.stay-grid label {
+  display: grid;
+  gap: 4px;
+  color: rgba(38, 58, 108, 0.58);
+  font-size: 9px;
+}
+
+.stay-grid input {
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  color: #1f387c;
+  border: 1px solid rgba(77, 107, 254, 0.14);
+  border-radius: 8px;
+  outline: 0;
+  background: rgba(255, 255, 255, 0.76);
+  font: inherit;
+  font-size: 11px;
+}
+
+.stay-grid input:focus {
+  border-color: rgba(77, 107, 254, 0.42);
+  box-shadow: 0 0 0 3px rgba(77, 107, 254, 0.08);
+}
+
+.stay-config {
+  margin-top: 9px;
+  padding: 9px;
+  border: 1px solid rgba(77, 107, 254, 0.12);
+  border-radius: 10px;
+  background: rgba(77, 107, 254, 0.035);
+}
+
+.stay-config__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: rgba(38, 58, 108, 0.62);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.stay-config__head button {
+  padding: 0;
+  color: #4160c8;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 9px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.stay-config__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px;
+  gap: 4px 8px;
+  align-items: center;
+  margin-top: 7px;
+}
+
+.stay-config__name {
+  overflow: hidden;
+  color: #263c6b;
+  font-size: 10px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stay-config__row small {
+  grid-column: 1;
+  grid-row: 2;
+  color: rgba(40, 61, 112, 0.48);
+  font-size: 8px;
+}
+
+.stay-config__row input {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  width: 100%;
+  height: 30px;
+  padding: 0 7px;
+  color: #1f387c;
+  border: 1px solid rgba(77, 107, 254, 0.14);
+  border-radius: 8px;
+  outline: 0;
+  background: rgba(255, 255, 255, 0.82);
+  font: inherit;
+  font-size: 11px;
+}
+
+.stay-config__row input:focus {
+  border-color: rgba(77, 107, 254, 0.42);
+  box-shadow: 0 0 0 3px rgba(77, 107, 254, 0.08);
+}
+
+.budget-warning {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.closure-warning {
+  margin-top: 9px;
+  padding: 9px 10px;
+  color: #8a4b08;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.09);
+  font-size: 9px;
+  line-height: 1.55;
+}
+
+.closure-warning strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10px;
+}
+
+.closure-warning p {
+  margin: 2px 0;
+}
+
+.closure-warning small {
+  display: block;
+  margin-top: 5px;
+  color: rgba(138, 75, 8, 0.72);
+  font-size: 8px;
+}
+
+.schedule-section {
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid rgba(77, 107, 254, 0.12);
+  border-radius: 12px;
+  background: rgba(77, 107, 254, 0.035);
+}
+
+.schedule-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.schedule-head span {
+  color: #1f387c;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.schedule-head small {
+  color: rgba(40, 61, 112, 0.46);
+  font-size: 8px;
+}
+
+.schedule-table {
+  display: grid;
+  gap: 4px;
+}
+
+.schedule-row {
+  display: grid;
+  grid-template-columns: minmax(78px, 1.4fr) 1.25fr 0.62fr 0.82fr;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 7px;
+  color: rgba(31, 56, 124, 0.78);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.58);
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.schedule-row--head {
+  min-height: 0;
+  padding: 0 7px;
+  color: rgba(38, 58, 108, 0.44);
+  background: transparent;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.schedule-row--start {
+  background: rgba(77, 107, 254, 0.07);
+}
+
+.schedule-row--return {
+  color: rgba(40, 61, 112, 0.58);
+  background: transparent;
+}
+
+.schedule-name {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  color: #1f387c;
+  font-weight: 650;
+}
+
+.schedule-name small {
+  overflow: hidden;
+  color: rgba(40, 61, 112, 0.44);
+  font-size: 7.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.schedule-stay {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  color: rgba(31, 56, 124, 0.78);
+}
+
+.schedule-stay small {
+  color: rgba(40, 61, 112, 0.42);
+  font-size: 7px;
+  white-space: nowrap;
+}
+
+.schedule-state {
+  justify-self: start;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: rgba(77, 107, 254, 0.08);
+  color: rgba(40, 61, 112, 0.7);
+  font-size: 8px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.schedule-state--open .schedule-state {
+  color: #1d6b4f;
+  background: rgba(34, 160, 110, 0.12);
+}
+
+.schedule-state--before-open .schedule-state,
+.schedule-state--over-close .schedule-state {
+  color: #9a5b06;
+  background: rgba(217, 119, 6, 0.13);
+}
+
+.schedule-state--closed .schedule-state,
+.schedule-state--weekday-closed .schedule-state {
+  color: #a33a2c;
+  background: rgba(220, 77, 58, 0.12);
+}
+
+.schedule-state--return .schedule-state {
+  color: rgba(40, 61, 112, 0.55);
+  background: rgba(77, 107, 254, 0.06);
+}
+
+.schedule-summary {
+  margin: 7px 0 0;
+  color: rgba(40, 61, 112, 0.56);
+  font-size: 8.5px;
+}
+
 .weight-toggle button {
   height: 30px;
   color: rgba(37, 58, 111, 0.56);
@@ -1153,6 +2212,10 @@ h1 {
   color: #2949ad;
   background: rgba(77, 107, 254, 0.14);
   box-shadow: inset 0 0 16px rgba(77, 107, 254, 0.05);
+}
+
+.weight-toggle--three {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 .export-row {

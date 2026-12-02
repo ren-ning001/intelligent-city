@@ -266,6 +266,26 @@ def optimize_open_tour(
                 cost_unit="s" if weight == "time" else "m",
                 cost_m=route.distance_m,
                 cost_s=round(route.estimated_duration_min * 60, 1),
+                stay_minutes=route.total_stay_minutes,
+                total_duration_min=route.total_duration_min,
+                within_budget=(
+                    None
+                    if request.max_duration_min is None
+                    else (route.total_duration_min or 0.0)
+                    <= request.max_duration_min + 1e-6
+                ),
+                over_budget_min=(
+                    round(
+                        max(
+                            0.0,
+                            (route.total_duration_min or 0.0)
+                            - request.max_duration_min,
+                        ),
+                        1,
+                    )
+                    if request.max_duration_min is not None
+                    else 0.0
+                ),
                 elapsed_ms=round(elapsed_ms, 3),
                 gap_percent=_gap_percent(cost, exact_cost),
                 improvement_percent=improvement_percent,
@@ -274,12 +294,22 @@ def optimize_open_tour(
         )
 
     all_names = [request.start_name, *names]
+    preferred = next(
+        item for item in algorithms if item.algorithm == "held_karp"
+    )
     return OptimizeResult(
         matrix_key=built["matrix_key"],
         network_cache_key=built["network_cache_key"],
         preferred_algorithm="held_karp",
         weight=weight,
         closed_loop=closed_loop,
+        network_type=request.network_type,
+        stay_minutes_per_stop=request.stay_minutes_per_stop,
+        stay_minutes_by_stop=preferred.route.stay_minutes_by_stop,
+        total_stay_minutes=preferred.stay_minutes,
+        max_duration_min=request.max_duration_min,
+        within_budget=preferred.within_budget,
+        over_budget_min=preferred.over_budget_min,
         cache_hit=built["cache_hit"],
         matrix_elapsed_ms=round(float(built["matrix_elapsed_ms"]), 3),
         matrix_build_ms=round(float(built.get("matrix_build_ms", 0.0)), 3),
@@ -311,6 +341,11 @@ def _route_request(
     weight: str,
     closed_loop: bool,
 ) -> RouteRequest:
+    ordered_stays: list[float] | None = None
+    if request.stay_minutes is not None:
+        ordered_stays = [request.stay_minutes[index] for index in order]
+        if closed_loop:
+            ordered_stays.append(0.0)
     if closed_loop:
         return RouteRequest(
             start=request.start,
@@ -319,6 +354,8 @@ def _route_request(
             network_type=request.network_type,
             weight=weight,
             closed_loop=True,
+            stay_minutes_per_stop=request.stay_minutes_per_stop,
+            stay_minutes=ordered_stays,
             search_radius_m=request.search_radius_m,
         )
     return RouteRequest(
@@ -328,6 +365,8 @@ def _route_request(
         network_type=request.network_type,
         weight=weight,
         closed_loop=False,
+        stay_minutes_per_stop=request.stay_minutes_per_stop,
+        stay_minutes=ordered_stays,
         search_radius_m=request.search_radius_m,
     )
 

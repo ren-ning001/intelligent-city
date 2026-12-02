@@ -59,6 +59,25 @@ def merge_route_results(routes: list[RouteResult]) -> RouteResult | None:
             sum(route.estimated_duration_min for route in routes),
             1,
         ),
+        stay_minutes_per_stop=routes[0].stay_minutes_per_stop,
+        total_stay_minutes=round(
+            sum(route.total_stay_minutes for route in routes),
+            1,
+        ),
+        total_duration_min=round(
+            sum(
+                (
+                    route.total_duration_min
+                    if route.total_duration_min is not None
+                    else route.estimated_duration_min + route.total_stay_minutes
+                )
+                for route in routes
+            ),
+            1,
+        ),
+        max_duration_min=None,
+        within_budget=None,
+        over_budget_min=0.0,
         network_type=routes[0].network_type,
         weight=routes[0].weight,
         closed_loop=False,

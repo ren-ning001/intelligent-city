@@ -13,6 +13,7 @@ from backend.app.order_optimizer import (
     two_opt,
 )
 from backend.app.osm_service import OsmService
+from helpers import requires_demo
 
 
 def _asymmetric_trap() -> list[list[float]]:
@@ -104,6 +105,8 @@ def test_nearest_neighbor_does_not_count_start_as_attraction() -> None:
     assert math.isclose(cost, 3)
     assert math.isclose(cost, open_cost(matrix, order))
 
+@pytest.mark.integration
+@requires_demo
 
 def test_open_tour_on_west_lake_demo_graph_is_comparable() -> None:
     service = OsmService()

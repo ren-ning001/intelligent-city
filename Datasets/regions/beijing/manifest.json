@@ -1,10 +1,10 @@
 {
   "region_id": "beijing",
   "name": "北京市",
-  "generated_at_utc": "2026-11-10T08:14:06.964602+00:00",
+  "generated_at_utc": "2026-12-02T03:06:14.797380+00:00",
   "mode": "full-pbf-with-on-demand-spatial-cache",
   "pbf": "regions/beijing/source/beijing-latest.osm.pbf",
-  "pbf_size_bytes": 37011501,
+  "pbf_size_bytes": 42288575,
   "bounds": [
     115.4,
     39.4,
@@ -18,14 +18,25 @@
   "sample_radius_m": 3000,
   "location_index": {
     "path": "regions/beijing/processed/locations.csv",
-    "location_count": 67543,
+    "location_count": 68235,
     "region_id": "beijing"
   },
   "sample_cache": {
     "cache_key": "d362133cd43d4b1bec3a",
     "network_type": "walk",
-    "node_count": 7939,
-    "edge_count": 22128,
+    "speed_profile": "highway-speed-v1",
+    "node_count": 7934,
+    "edge_count": 22118,
+    "component": {
+      "method": "largest_strongly_connected",
+      "nodes_before": 7934,
+      "nodes_after": 7934,
+      "edges_before": 22118,
+      "edges_after": 22118,
+      "removed_nodes": 0,
+      "removed_edges": 0,
+      "strongly_connected": true
+    },
     "poi_count": 281,
     "poi_source": "offline-region",
     "attribution": "© OpenStreetMap contributors"

@@ -9,8 +9,11 @@ from backend.app.models import (
     RouteRequest,
 )
 from backend.app.osm_service import OsmService
+from helpers import requires_demo
 
 
+@pytest.mark.integration
+@requires_demo
 def test_demo_data_can_include_hotels_dynamically() -> None:
     service = OsmService()
     result = service.search_pois(
@@ -27,6 +30,8 @@ def test_demo_data_can_include_hotels_dynamically() -> None:
     assert all("hotel" in poi.categories for poi in result.pois)
 
 
+@pytest.mark.integration
+@requires_demo
 def test_demo_graph_produces_real_route_geometry() -> None:
     service = OsmService()
     result = service.plan_route(

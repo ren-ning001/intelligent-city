@@ -47,16 +47,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def region_status(region: Any) -> dict[str, Any]:
+    status = region.status
     return {
         "id": region.region_id,
         "name": region.name,
         "pbf": str(region.pbf_path),
-        "available": region.available,
-        "size_mb": (
-            round(region.pbf_path.stat().st_size / 1024 / 1024, 2)
-            if region.available
-            else 0
-        ),
+        "available": status["status"] == "ready",
+        "status": status["status"],
+        "detail": status["detail"],
+        "size_mb": round(status["size_bytes"] / 1024 / 1024, 2),
         "bounds": list(region.bounds),
         "sample_center": region.sample_center.model_dump(),
     }
@@ -94,7 +93,9 @@ def main() -> int:
     print(json.dumps(statuses, ensure_ascii=False, indent=2))
     if missing:
         names = "、".join(item["name"] for item in missing)
-        raise FileNotFoundError(f"以下区域缺少PBF文件：{names}")
+        raise FileNotFoundError(
+            f"以下区域的PBF文件缺失、只有Git LFS指针或文件头异常：{names}"
+        )
     if args.validate_only:
         print("离线区域配置和PBF文件检查通过。")
         return 0

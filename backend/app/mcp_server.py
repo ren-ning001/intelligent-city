@@ -66,6 +66,9 @@ def plan_walking_route(
     waypoints: list[dict[str, float]] | None = None,
     weight: str = "length",
     network_type: str = "walk",
+    stay_minutes_per_stop: float = 0.0,
+    stay_minutes: list[float] | None = None,
+    max_duration_min: float | None = None,
     search_radius_m: int = 5000,
 ) -> dict[str, Any]:
     """在OSM真实路网上规划起点、途经点和终点的有向路线；可选距离/时间权重。"""
@@ -75,6 +78,9 @@ def plan_walking_route(
         waypoints=[Coordinate(**item) for item in (waypoints or [])],
         network_type=network_type,
         weight=weight,
+        stay_minutes_per_stop=stay_minutes_per_stop,
+        stay_minutes=stay_minutes,
+        max_duration_min=max_duration_min,
         search_radius_m=search_radius_m,
     )
     return get_osm_service().plan_route(request).model_dump()
@@ -86,14 +92,29 @@ def publish_tourism_itinerary(
     break_before_indexes: list[int] | None = None,
     weight: str = "length",
     network_type: str = "walk",
+    stay_minutes_per_stop: float = 0.0,
+    stay_minutes: list[float] | None = None,
+    max_duration_min: float | None = None,
     search_radius_m: int = 5000,
 ) -> dict[str, Any]:
     """最终发布工具：按游览顺序一次提交全部地点；换乘前的地点索引写入break列表。"""
+    normalized_points = [Coordinate(**item) for item in points]
+    normalized_stays = stay_minutes
+    if (
+        normalized_stays is not None
+        and len(normalized_stays) == len(normalized_points)
+    ):
+        # 工具约定 stay_minutes 从第一个地点之后开始；模型偶尔会按“包含起点
+        # 的逐点列表”提交，此时去掉起点的第一项，闭环末尾的 0 保留为返程项。
+        normalized_stays = normalized_stays[1:]
     request = ItineraryRequest(
-        points=[Coordinate(**item) for item in points],
+        points=normalized_points,
         break_before_indexes=break_before_indexes or [],
         network_type=network_type,
         weight=weight,
+        stay_minutes_per_stop=stay_minutes_per_stop,
+        stay_minutes=normalized_stays,
+        max_duration_min=max_duration_min,
         search_radius_m=search_radius_m,
     )
     return get_osm_service().publish_itinerary(request).model_dump()
@@ -108,6 +129,9 @@ def optimize_itinerary_order(
     weight: str = "length",
     closed_loop: bool = False,
     network_type: str = "walk",
+    stay_minutes_per_stop: float = 0.0,
+    stay_minutes: list[float] | None = None,
+    max_duration_min: float | None = None,
     search_radius_m: int = 5000,
 ) -> dict[str, Any]:
     """在真实路网上比较当前顺序、最近邻、2-opt 和 Held-Karp，返回可发布的确定性顺序。
@@ -122,6 +146,9 @@ def optimize_itinerary_order(
         weight=weight,
         closed_loop=closed_loop,
         network_type=network_type,
+        stay_minutes_per_stop=stay_minutes_per_stop,
+        stay_minutes=stay_minutes,
+        max_duration_min=max_duration_min,
         search_radius_m=search_radius_m,
     )
     result = optimize_open_tour(request)
@@ -140,6 +167,13 @@ def optimize_itinerary_order(
         "cost_unit": preferred.cost_unit,
         "cost_m": preferred.cost_m,
         "cost_s": preferred.cost_s,
+        "stay_minutes_per_stop": result.stay_minutes_per_stop,
+        "stay_minutes_by_stop": result.stay_minutes_by_stop,
+        "total_stay_minutes": result.total_stay_minutes,
+        "total_duration_min": preferred.total_duration_min,
+        "max_duration_min": result.max_duration_min,
+        "within_budget": result.within_budget,
+        "over_budget_min": result.over_budget_min,
         "gap_percent": preferred.gap_percent,
         "comparison": [
             {
@@ -151,6 +185,10 @@ def optimize_itinerary_order(
                 "cost_unit": item.cost_unit,
                 "cost_m": item.cost_m,
                 "cost_s": item.cost_s,
+                "stay_minutes": item.stay_minutes,
+                "total_duration_min": item.total_duration_min,
+                "within_budget": item.within_budget,
+                "over_budget_min": item.over_budget_min,
                 "gap_percent": item.gap_percent,
                 "improvement_percent": item.improvement_percent,
             }

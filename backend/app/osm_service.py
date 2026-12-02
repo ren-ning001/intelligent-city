@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import threading
 import time
@@ -18,7 +19,9 @@ from osmnx._errors import InsufficientResponseError, ResponseStatusCodeError
 from shapely.geometry import LineString, Point
 
 from .config import Settings, get_settings
+from .data_integrity import demo_dataset_status
 from .offline_regions import OfflineRegion, OfflineRegionCatalog
+from .scenic_metadata import ScenicSpot, lookup_scenic_spot, search_scenic_spots
 from .models import (
     Coordinate,
     GeocodeResult,
@@ -112,6 +115,7 @@ CITY_QUERY_PREFIXES = {
     "宁波": "宁波市, 浙江省",
 }
 ResultT = TypeVar("ResultT")
+logger = logging.getLogger(__name__)
 
 
 def _haversine_m(first: Coordinate, second: Coordinate) -> float:
@@ -124,6 +128,112 @@ def _haversine_m(first: Coordinate, second: Coordinate) -> float:
         + math.cos(lat1) * math.cos(lat2) * math.sin(d_lon / 2) ** 2
     )
     return 2 * radius * math.asin(math.sqrt(value))
+
+
+def _unique_points(points: list[Coordinate]) -> list[Coordinate]:
+    """按坐标去重且保持首次出现顺序，用于估算查询圆覆盖范围。"""
+    unique: list[Coordinate] = []
+    for point in points:
+        if all(
+            abs(point.latitude - item.latitude) >= 1e-9
+            or abs(point.longitude - item.longitude) >= 1e-9
+            for item in unique
+        ):
+            unique.append(point)
+    return unique
+
+
+def _same_point(first: Coordinate, second: Coordinate) -> bool:
+    return (
+        abs(first.latitude - second.latitude) < 1e-9
+        and abs(first.longitude - second.longitude) < 1e-9
+    )
+
+
+def _resolve_stay_minutes(
+    points: list[Coordinate],
+    values: list[float] | None,
+    default: float,
+) -> list[float]:
+    """返回与 points[1:] 对齐的逐点停留时间；闭环回起点不计停留。"""
+    destination_count = len(points) - 1
+    if values is None:
+        stays = [float(default)] * destination_count
+    else:
+        if len(values) != destination_count:
+            raise ValueError(
+                f"stay_minutes 需要{destination_count}个值（起点之后的每个地点一个），"
+                f"实际{len(values)}个"
+            )
+        stays = [float(value) for value in values]
+    if len(points) >= 2 and _same_point(points[0], points[-1]):
+        stays = stays[:-1]
+    if any(
+        not math.isfinite(value) or value < 0 or value > 1440
+        for value in stays
+    ):
+        raise ValueError("停留时间必须是0到1440分钟之间的数字")
+    return stays
+
+
+def _scenic_geocode_result(query: str, spot: ScenicSpot) -> GeocodeResult:
+    parts = [spot.name]
+    if spot.area and spot.area != spot.name:
+        parts.append(spot.area)
+    parts.extend(["杭州市", "浙江省", "中国"])
+    return GeocodeResult(
+        query=query,
+        display_name=", ".join(parts),
+        latitude=spot.latitude,
+        longitude=spot.longitude,
+        suggested_stay_minutes=spot.suggested_stay_minutes,
+        opening_hours=spot.opening_hours,
+        scenic_area=spot.area,
+        scenic_note=spot.note or None,
+    )
+
+
+def _with_scenic_metadata(result: GeocodeResult) -> GeocodeResult:
+    if result.suggested_stay_minutes is not None:
+        return result
+    spot = lookup_scenic_spot(result.display_name)
+    if spot is None:
+        return result
+    return result.model_copy(
+        update={
+            "suggested_stay_minutes": spot.suggested_stay_minutes,
+            "opening_hours": spot.opening_hours,
+            "scenic_area": spot.area,
+            "scenic_note": spot.note or None,
+        }
+    )
+
+
+def _location_merge_key(result: GeocodeResult) -> str:
+    spot = lookup_scenic_spot(result.display_name) or lookup_scenic_spot(
+        result.query
+    )
+    if spot is not None:
+        return spot.name.casefold()
+    return result.display_name.split(",")[0].strip().casefold()
+
+
+def _merge_near_duplicate_locations(
+    results: list[GeocodeResult],
+    radius_m: float = 500.0,
+) -> list[GeocodeResult]:
+    """同名且相距很近的地点通常是同一景点的不同 OSM 对象，只保留首个。"""
+    merged: list[GeocodeResult] = []
+    for result in results:
+        name = _location_merge_key(result)
+        if any(
+            _location_merge_key(existing) == name
+            and _haversine_m(existing, result) <= radius_m
+            for existing in merged
+        ):
+            continue
+        merged.append(result)
+    return merged
 
 
 def _stable_key(payload: dict[str, Any]) -> str:
@@ -309,11 +419,19 @@ class OsmService:
     def _load_demo_location_index(self) -> list[dict[str, Any]]:
         if self._demo_location_index is not None:
             return self._demo_location_index
-        path = self.datasets_dir / "raw" / "osm_features.gpkg"
-        if not path.is_file():
+        if not self._demo_ready():
             self._demo_location_index = []
             return self._demo_location_index
-        features = gpd.read_file(path, layer="pois")
+        path = self.datasets_dir / "raw" / "osm_features.gpkg"
+        try:
+            features = gpd.read_file(path, layer="pois")
+        except Exception as error:
+            logger.warning(
+                "西湖演示 POI 缓存不可用，地名索引改用离线或在线数据：%s",
+                error,
+            )
+            self._demo_location_index = []
+            return self._demo_location_index
         if features.empty:
             self._demo_location_index = []
             return self._demo_location_index
@@ -583,27 +701,31 @@ class OsmService:
 
     def search_locations(self, query: str, limit: int = 8) -> LocationSearchResult:
         normalized = " ".join(query.split())
-        local = [
-            *self._search_demo_locations(normalized, limit),
-            *self._search_offline_locations(normalized, limit),
+        catalog = [
+            _scenic_geocode_result(normalized, spot)
+            for spot in search_scenic_spots(normalized, limit=3)
         ]
+        # 景区目录是已知景点的权威条目；命中时不再混入同名 OSM 对象，
+        # 避免“苏堤春晓 / 苏堤 / 苏堤六桥修缮记”同时出现。
+        local = (
+            catalog
+            if catalog
+            else [
+                *self._search_demo_locations(normalized, limit),
+                *self._search_offline_locations(normalized, limit),
+            ]
+        )
         remote: list[GeocodeResult] = []
         if not local:
             try:
                 remote = self._search_nominatim(normalized, limit)
             except requests.RequestException:
                 remote = []
-        unique: dict[tuple[str, float, float], GeocodeResult] = {}
-        for result in [*local, *remote]:
-            key = (
-                result.display_name.casefold(),
-                round(result.latitude, 5),
-                round(result.longitude, 5),
-            )
-            unique.setdefault(key, result)
+        unique = _merge_near_duplicate_locations([*local, *remote])
+        results = [_with_scenic_metadata(item) for item in unique]
         return LocationSearchResult(
             query=normalized,
-            results=list(unique.values())[:limit],
+            results=results[:limit],
         )
 
     def geocode(self, query: str) -> GeocodeResult:
@@ -613,7 +735,12 @@ class OsmService:
         if cached:
             result = GeocodeResult(**cached)
             if self._cached_geocode_matches_query(normalized, result):
-                return result
+                enriched = _with_scenic_metadata(result)
+                if enriched is not result:
+                    with self._lock:
+                        self._geocode_cache[cache_key] = enriched.model_dump()
+                        self._save_geocode_cache()
+                return enriched
 
         candidates = self.search_locations(normalized, limit=8).results
         if not candidates:
@@ -731,18 +858,47 @@ class OsmService:
                 return True
         return False
 
-    def _demo_contains(self, center: Coordinate, radius_m: int) -> bool:
-        if not self._demo_manifest:
-            return False
+    def demo_status(self) -> dict[str, Any]:
+        """返回西湖演示数据的完整性状态，供健康检查和前端提示使用。"""
+        return demo_dataset_status(self.datasets_dir)
+
+    def _demo_ready(self) -> bool:
+        return bool(self.demo_status().get("ready"))
+
+    def _demo_center_and_radius(self) -> tuple[Coordinate, float] | None:
+        """返回演示缓存中心和覆盖半径；演示数据不可用时返回 None。"""
+        if not self._demo_manifest or not self._demo_ready():
+            return None
         demo_center_raw = self._demo_manifest.get("center_point", [])
         if len(demo_center_raw) != 2:
-            return False
-        demo_center = Coordinate(
-            latitude=float(demo_center_raw[0]),
-            longitude=float(demo_center_raw[1]),
+            return None
+        return (
+            Coordinate(
+                latitude=float(demo_center_raw[0]),
+                longitude=float(demo_center_raw[1]),
+            ),
+            float(self._demo_manifest.get("radius_m", 0)),
         )
-        demo_radius = float(self._demo_manifest.get("radius_m", 0))
+
+    def _demo_contains(self, center: Coordinate, radius_m: int) -> bool:
+        bounds = self._demo_center_and_radius()
+        if bounds is None:
+            return False
+        demo_center, demo_radius = bounds
         return _haversine_m(center, demo_center) + radius_m <= demo_radius
+
+    def _demo_covers_center(self, center: Coordinate) -> bool:
+        """查询圆超出演示范围时，只要中心仍在演示图内就可用它做局部准备。
+
+        例如西湖演示图半径 5 km，Agent 以两景点中点为圆心请求 3 km 缓存时，
+        查询圆可能略微超出边界，但实际路线点位仍在演示图内。此时使用演示图
+        做局部查询，避免因为默认半径而误触发 Overpass 下载。
+        """
+        bounds = self._demo_center_and_radius()
+        if bounds is None:
+            return False
+        demo_center, demo_radius = bounds
+        return _haversine_m(center, demo_center) <= demo_radius - 10
 
     def _query_pois(
         self,
@@ -750,10 +906,15 @@ class OsmService:
         radius_m: int,
         categories: list[str],
     ) -> tuple[gpd.GeoDataFrame, str]:
-        if self._demo_contains(center, radius_m):
+        if self._demo_contains(center, radius_m) or self._demo_covers_center(center):
             path = self.datasets_dir / "raw" / "osm_features.gpkg"
-            if path.is_file():
+            try:
                 return gpd.read_file(path, layer="pois"), "demo-cache"
+            except Exception as error:
+                logger.warning(
+                    "西湖演示 POI 缓存读取失败，回退到离线或在线数据源：%s",
+                    error,
+                )
 
         tags = self._merge_query_tags(categories)
         offline_region = self.offline_regions.find(center, radius_m)
@@ -771,27 +932,45 @@ class OsmService:
         cache_path = self.poi_dir / f"{key}.gpkg"
         if cache_path.is_file():
             source = "offline-region" if offline_region else "query-cache"
-            return gpd.read_file(cache_path, layer="pois"), source
+            try:
+                return gpd.read_file(cache_path, layer="pois"), source
+            except Exception as error:
+                logger.warning(
+                    "POI 缓存损坏，将重新获取：%s（%s）",
+                    cache_path,
+                    error,
+                )
+                try:
+                    cache_path.unlink()
+                except OSError:
+                    pass
 
         if offline_region is not None:
-            features = self._offline_pois(
-                offline_region,
-                center,
-                radius_m,
-                tags,
-            )
-            safe = features.copy()
-            for column in safe.columns:
-                if column != safe.geometry.name:
-                    safe[column] = safe[column].map(_scalar)
-            if not safe.empty:
-                safe.to_file(
-                    cache_path,
-                    layer="pois",
-                    driver="GPKG",
-                    index=False,
+            try:
+                features = self._offline_pois(
+                    offline_region,
+                    center,
+                    radius_m,
+                    tags,
                 )
-            return safe, "offline-region"
+                safe = features.copy()
+                for column in safe.columns:
+                    if column != safe.geometry.name:
+                        safe[column] = safe[column].map(_scalar)
+                if not safe.empty:
+                    safe.to_file(
+                        cache_path,
+                        layer="pois",
+                        driver="GPKG",
+                        index=False,
+                    )
+                return safe, "offline-region"
+            except Exception as error:
+                logger.warning(
+                    "%s 离线 POI 读取失败，回退到在线查询：%s",
+                    offline_region.name,
+                    error,
+                )
 
         features = self._run_overpass(
             lambda: ox.features_from_point(
@@ -879,7 +1058,11 @@ class OsmService:
                 "osm_type",
                 row.get("element_type", row.get("element", "")),
             )
-            osm_id = row.get("osmid", row.get("id", ""))
+            osm_id = row.get(
+                "osmid",
+                row.get("osm_id", row.get("id", "")),
+            )
+            spot = lookup_scenic_spot(name)
             pois.append(
                 PoiFeature(
                     osm_type=str(osm_type),
@@ -888,6 +1071,12 @@ class OsmService:
                     categories=matched,
                     latitude=round(float(geometry.y), 7),
                     longitude=round(float(geometry.x), 7),
+                    suggested_stay_minutes=(
+                        spot.suggested_stay_minutes if spot else None
+                    ),
+                    opening_hours=spot.opening_hours if spot else None,
+                    scenic_area=spot.area if spot else None,
+                    scenic_note=(spot.note or None) if spot else None,
                 )
             )
 
@@ -908,29 +1097,24 @@ class OsmService:
         network_type: str,
         coverage_points: list[Coordinate] | None = None,
     ) -> str:
-        if network_type == "walk" and self._demo_manifest:
-            demo_center_raw = self._demo_manifest.get("center_point", [])
-            demo_radius = float(self._demo_manifest.get("radius_m", 0))
-            if len(demo_center_raw) == 2:
-                demo_center = Coordinate(
-                    latitude=float(demo_center_raw[0]),
-                    longitude=float(demo_center_raw[1]),
+        if network_type == "walk" and self._demo_ready():
+            # 有具体访问点时，只要求这些点落在演示图内；否则优先要求整个
+            # 查询圆被覆盖，中心仍在演示图内时退化为局部覆盖。这样既不会
+            # 把边缘点吸附到图外，也不会因为 prepare_region 的默认半径而
+            # 误触发 Overpass 下载。
+            if coverage_points:
+                bounds = self._demo_center_and_radius()
+                inside_demo = bool(bounds) and all(
+                    _haversine_m(point, bounds[0]) <= bounds[1] - 10
+                    for point in coverage_points
                 )
-                # 有具体访问点时，只要求这些点落在演示图内；否则要求整个
-                # 查询圆被覆盖。这样既不会把边缘点吸附到图外，也不会因为
-                # search_radius_m 的 5 km 默认值而错过可用的演示图。
-                if coverage_points:
-                    inside_demo = all(
-                        _haversine_m(point, demo_center) <= demo_radius - 10
-                        for point in coverage_points
-                    )
-                else:
-                    inside_demo = (
-                        _haversine_m(center, demo_center) + radius_m
-                        <= demo_radius + 1
-                    )
-                if inside_demo:
-                    return "demo-west-lake-walk"
+            else:
+                inside_demo = (
+                    self._demo_contains(center, radius_m)
+                    or self._demo_covers_center(center)
+                )
+            if inside_demo:
+                return "demo-west-lake-walk"
         offline_region = self.offline_regions.find(center, radius_m)
         return _stable_key(
             {
@@ -1007,18 +1191,33 @@ class OsmService:
                 path = self.network_dir / f"{key}.graphml"
 
             generated = False
+            graph: nx.MultiDiGraph | None = None
             if path.is_file():
-                graph = ox.load_graphml(path)
-            else:
+                try:
+                    graph = ox.load_graphml(path)
+                except Exception as error:
+                    logger.warning(
+                        "路网缓存不可用，将重新构建：%s（%s）",
+                        path,
+                        error,
+                    )
+            if graph is None:
                 offline_region = self.offline_regions.find(center, radius_m)
                 if offline_region is not None:
-                    graph = self._offline_network(
-                        offline_region,
-                        center,
-                        radius_m,
-                        network_type,
-                    )
-                else:
+                    try:
+                        graph = self._offline_network(
+                            offline_region,
+                            center,
+                            radius_m,
+                            network_type,
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "%s 离线路网读取失败，回退到在线查询：%s",
+                            offline_region.name,
+                            error,
+                        )
+                if graph is None:
                     graph = self._run_overpass(
                         lambda: ox.graph_from_point(
                             (center.latitude, center.longitude),
@@ -1115,11 +1314,18 @@ class OsmService:
 
     def plan_route(self, request: RouteRequest) -> RouteResult:
         points = [request.start, *request.waypoints, request.end]
+        # 闭环路线会重复首点；查询圆只按不重复地点计算，避免中心偏移后
+        # 误判为演示数据包覆盖不到而回退在线数据。
+        coverage_points = _unique_points(points)
         center = Coordinate(
-            latitude=sum(point.latitude for point in points) / len(points),
-            longitude=sum(point.longitude for point in points) / len(points),
+            latitude=sum(point.latitude for point in coverage_points)
+            / len(coverage_points),
+            longitude=sum(point.longitude for point in coverage_points)
+            / len(coverage_points),
         )
-        required_radius = max(_haversine_m(center, point) for point in points) + 750
+        required_radius = (
+            max(_haversine_m(center, point) for point in coverage_points) + 750
+        )
         radius_m = max(float(request.search_radius_m), required_radius)
         if radius_m > self.settings.max_query_radius_m:
             raise ValueError(
@@ -1131,7 +1337,7 @@ class OsmService:
             center,
             math.ceil(radius_m),
             request.network_type,
-            coverage_points=points,
+            coverage_points=coverage_points,
         )
         nodes = ox.nearest_nodes(
             graph,
@@ -1185,15 +1391,39 @@ class OsmService:
             duration_min = total_distance / 1000 / SPEED_KMH[request.network_type] * 60
         visited_points = points
         if (
-            request.closed_loop
-            and len(points) >= 2
-            and abs(points[0].latitude - points[-1].latitude) < 1e-9
-            and abs(points[0].longitude - points[-1].longitude) < 1e-9
+            len(points) >= 2
+            and _same_point(points[0], points[-1])
         ):
+            # 手动闭环可能只重复末点而不带 closed_loop 标记；回到起点不是一次
+            # 新的停留，停留次数按不重复的游览点计算。
             visited_points = points[:-1]
+        stay_minutes_by_stop = _resolve_stay_minutes(
+            points,
+            request.stay_minutes,
+            request.stay_minutes_per_stop,
+        )
+        total_stay_minutes = round(sum(stay_minutes_by_stop), 1)
+        total_duration_min = round(duration_min + total_stay_minutes, 1)
+        within_budget = (
+            None
+            if request.max_duration_min is None
+            else total_duration_min <= request.max_duration_min + 1e-6
+        )
+        over_budget_min = (
+            round(max(0.0, total_duration_min - request.max_duration_min), 1)
+            if request.max_duration_min is not None
+            else 0.0
+        )
         return RouteResult(
             distance_m=round(total_distance, 1),
             estimated_duration_min=round(duration_min, 1),
+            stay_minutes_per_stop=request.stay_minutes_per_stop,
+            stay_minutes_by_stop=stay_minutes_by_stop,
+            total_stay_minutes=total_stay_minutes,
+            total_duration_min=total_duration_min,
+            max_duration_min=request.max_duration_min,
+            within_budget=within_budget,
+            over_budget_min=over_budget_min,
             network_type=request.network_type,
             weight=request.weight,
             closed_loop=request.closed_loop,
@@ -1227,6 +1457,7 @@ class OsmService:
                         waypoints=points[1:-1],
                         network_type=request.network_type,
                         weight=request.weight,
+                        stay_minutes_per_stop=0.0,
                         search_radius_m=request.search_radius_m,
                     )
                 )
@@ -1234,6 +1465,53 @@ class OsmService:
         merged = merge_route_results(routes)
         if merged is None:
             raise RuntimeError("最终行程没有生成任何可渲染路线")
+        unique_indexes: list[int] = []
+        for index, point in enumerate(request.points):
+            if (
+                not unique_indexes
+                or not _same_point(request.points[unique_indexes[-1]], point)
+            ):
+                unique_indexes.append(index)
+        unique_points = [request.points[index] for index in unique_indexes]
+        if request.stay_minutes is None:
+            unique_values = None
+        else:
+            if len(request.stay_minutes) != len(request.points) - 1:
+                raise ValueError(
+                    f"stay_minutes 需要{len(request.points) - 1}个值"
+                    "（第一个地点之后的每个地点一个）"
+                )
+            unique_values = [
+                request.stay_minutes[index - 1]
+                for index in unique_indexes[1:]
+            ]
+        stay_minutes_by_stop = _resolve_stay_minutes(
+            unique_points,
+            unique_values,
+            request.stay_minutes_per_stop,
+        )
+        total_stay_minutes = round(sum(stay_minutes_by_stop), 1)
+        merged.closed_loop = _same_point(
+            request.points[0],
+            request.points[-1],
+        )
+        merged.stay_minutes_per_stop = request.stay_minutes_per_stop
+        merged.stay_minutes_by_stop = stay_minutes_by_stop
+        merged.total_stay_minutes = total_stay_minutes
+        merged.total_duration_min = round(
+            merged.estimated_duration_min + total_stay_minutes,
+            1,
+        )
+        merged.max_duration_min = request.max_duration_min
+        if request.max_duration_min is not None:
+            merged.within_budget = (
+                merged.total_duration_min
+                <= request.max_duration_min + 1e-6
+            )
+            merged.over_budget_min = round(
+                max(0.0, merged.total_duration_min - request.max_duration_min),
+                1,
+            )
         return merged
 
     def prepare_region(self, request: PrepareRegionRequest) -> dict[str, Any]:

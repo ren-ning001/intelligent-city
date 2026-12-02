@@ -30,6 +30,38 @@ Agent 的系统提示要求：待排序景点达到 2 个（含起点至少 3 �
 先调用一次 `optimize_itinerary_order`，再按返回的 `names` 顺序发布。因此 Agent
 不再只依赖语义排序；如果工具失败，才退回原有的语义顺序。
 
+### MCP 客户端安装与启动检查
+
+`plugins/zyourroad-osm/cordis.patch.yml` 只声明要加载的 MCP 客户端组件，不会
+自动安装 npm 包。首次运行或重建 `.dsh-home` 后，需要把客户端安装到当前 profile：
+
+```powershell
+$env:DSH_HOME = (Join-Path (Get-Location) ".dsh-home")
+dsh plugin --profile sdk-minimal add "@deepseek-ai/dsh-mcp-client@0.2.2-rc.2"
+```
+
+`plugins/zyourroad-osm/package.json` 已声明该依赖，也可以安装整个 bundle：
+
+```powershell
+$env:DSH_HOME = (Join-Path (Get-Location) ".dsh-home")
+$PluginPath = (Resolve-Path ".\plugins\zyourroad-osm").Path.Replace("\", "/")
+dsh plugin --profile sdk-minimal add "file:$PluginPath"
+```
+
+安装后必须重启后端，让 DSH 重新加载 profile；旧会话不会补上新的工具列表。
+健康检查 `/api/health` 的 `agent_checks` 现在会检查 `mcp_importable` 和
+`mcp_client_present`，任何一个为 `false` 都表示 Agent 看不到
+`mcp__zyourroad__*` 工具，而不是模型能力问题。
+
+### Agent 路线与前端时刻表
+
+Agent 发布路线后，后端会从本轮 `geocode_location` 和 `search_tourism_pois`
+结果中把路线点映射回真实地点名称、建议停留时长和开放时间，并通过
+`route_stops` 随聊天响应返回。前端用这份数据填充路线地点列表和游览时刻表，
+因此 Agent 生成的路线也能显示景点名、开放/闭馆状态和逐站停留建议，而不是
+只显示「地点2」。历史会话的路线快照同样保存 `route_stops`，切换会话后可以
+恢复。
+
 ### Agent 读取界面当前路线
 
 规划器规划的路线只存在于前端状态里，不在 Agent 自己的 MCP 调用记录中。为了让
@@ -100,6 +132,10 @@ Agent 的「可审计执行过程」不再把所有步骤都显示成「调用�
 - 支持起点、终点、多个途经点、不连续换乘段，以及最后回到起点的闭环行程。
 - 相同区域查询会缓存为GraphML和GeoPackage，以加快后续规划。
 - 西湖固定数据用于快速演示和可重复实验；其他未安装地区以Overpass作为兜底。
+- 西湖演示图半径 5 km。Agent 为两个景点准备 3 km 缓存时，查询圆可能略微
+  超出演示图边界，但路线点仍在演示图内；此时自动使用演示图做局部覆盖，
+  不再误触发 Overpass 下载。只有中心完全落在演示图外时才回退离线城市包或
+  在线查询。
 
 ### 多景点访问顺序优化
 
@@ -180,8 +216,18 @@ JSONL、口径差异 CSV 与图表。
 - DeepSeek蓝白视觉风格，路线规划器和Agent窗口支持拖动、缩放、折叠与关闭。
 - 支持地点搜索、起终点、任意途经点、地图POI选点和自由选点模式。
 - 支持距离/时间两种代价口径、开放/闭环两种行程模型。
+- 支持每站停留时间与总时长上限；路线和算法对照会同时给出纯通行时间、
+  含停留总时长以及是否超出预算。
+- 支持按景点单独设置停留时间；内置杭州景区目录提供建议停留时长和参考开放时间，
+  地点搜索和 POI 卡片会显示这些信息。
+- 规划器可选游览日期与开始时间，按预计出发/到达时刻检查开放时段；遇到周一等闭馆日、
+  已闭馆或游览结束超过闭馆时间时给出提示，但不会拒绝路线。
+- 路线结果提供游览时刻表，逐站显示到达、停留、离开和开放状态，并对比建议停留时长；
+  闭环行程额外显示返回起点的时刻。
+- 规划器支持步行/骑行/驾车切换；骑行和驾车需要离线城市包或在线 OSM 数据，
+  西湖演示包只包含步行路网。
 - 支持四种算法结果的对照与地图切换，以及算法对照 CSV、逐对距离 CSV、
-  路线 GeoJSON/GPX 导出。
+  路线 GeoJSON/GPX 导出和路线摘要一键复制。
 - 规划完成后可勾选移出若干地点，仅重算保留地点；旧路线和已移出地点保留为暗色，
   新路线用亮色覆盖，重合路段显示新路线。
 - 重算会同步更新地点列表、优化输入、指标、分段、导出和POI检索范围。
@@ -190,6 +236,7 @@ JSONL、口径差异 CSV 与图表。
 - FastAPI提供REST接口、SSE流式Agent事件和Swagger文档。
 - 对话保存为 `zyourroad-chat.jsonl`。
 - 工具调用和完整结果保存为 `zyourroad-events.jsonl`。
+- 每轮最终路线与 POI 保存为 `zyourroad-routes.jsonl`，切换历史会话时恢复地图。
 - 支持新建会话、历史会话列表、切换会话及恢复工具时间线。
 
 ## 系统架构
@@ -235,7 +282,7 @@ FastAPI Backend
 
 ## 环境要求
 
-- Windows 10/11与PowerShell。
+- Windows 10/11 与 PowerShell，或 macOS/Linux 与 bash。
 - Git及Git LFS。
 - Conda或Miniconda。
 - Node.js 20.19+。
@@ -370,6 +417,35 @@ npm run build
 Pop-Location
 ```
 
+如果当前目录只有 Git LFS 指针而没有真实数据，依赖西湖演示数据的集成测试会自动跳过；
+其余测试仍会运行。可以用 `GET /api/health` 查看 `data_ready`、`demo_cache` 和
+`offline_regions[*].status`，确认数据是否完整。
+
+### 8. macOS / Linux 启动
+
+首次准备依赖：
+
+```bash
+bash scripts/setup-dev.sh
+```
+
+编辑 `.env` 填入 DeepSeek API 密钥后，同时启动前后端：
+
+```bash
+bash scripts/start-dev.sh
+```
+
+也可以分别启动：
+
+```bash
+bash scripts/start-backend.sh
+bash scripts/start-frontend.sh
+```
+
+脚本会自动选择 `$ZYOURROAD_PYTHON`、名为 `zyourroad` 的 Conda 环境、项目内
+`.venv` 或系统 `python3`。数据文件必须通过 `git lfs pull` 获取；健康检查会明确
+指出缺失或只有 LFS 指针的数据文件。
+
 ## 主要接口
 
 | 方法 | 路径 | 用途 |
@@ -378,13 +454,17 @@ Pop-Location
 | POST | `/api/geocode` | 单一地点地理编码 |
 | POST | `/api/geocode/search` | 地点候选搜索 |
 | POST | `/api/pois/search` | 分类旅游POI检索 |
-| POST | `/api/routes/plan` | 给定顺序的真实路网路线，可选 `weight=length/time`、闭环 |
-| POST | `/api/routes/optimize` | 开放/闭环访问顺序优化、双口径代价与算法对照 |
+| POST | `/api/routes/plan` | 给定顺序的真实路网路线，可选 `weight=length/time`、闭环、每站停留与总时长上限 |
+| POST | `/api/routes/optimize` | 开放/闭环访问顺序优化、双口径代价、逐景点停留、总时长预算与算法对照 |
+| GET | `/api/scenic/spots` | 景区目录、建议停留时长和参考开放时间 |
 | GET | `/api/routes/optimize/{matrix_key}/pairs.csv` | 导出缓存矩阵的逐对距离（CSV） |
 | POST | `/api/regions/prepare` | 准备小区域路网/POI缓存 |
 | POST | `/api/agent/chat` | Agent单轮对话 |
 | POST | `/api/agent/chat/stream` | Agent SSE流式对话与工具事件 |
 | GET | `/api/agent/sessions` | 历史会话列表 |
+
+`GET /api/agent/sessions/{id}` 还会返回该会话最近一次 `route` 和 `poi_result`，
+前端切换历史会话时据此恢复地图路线与 POI。
 | GET | `/api/agent/sessions/{id}` | 会话消息与工具时间线 |
 
 `POST /api/agent/chat` 与 `/api/agent/chat/stream` 的请求体可带可选的
@@ -405,6 +485,8 @@ Pop-Location
   "attraction_names": ["苏堤春晓", "花港观鱼"],
   "weight": "time",
   "closed_loop": true,
+  "stay_minutes": [90, 60],
+  "max_duration_min": 240,
   "network_type": "walk",
   "search_radius_m": 5000
 }
@@ -412,7 +494,9 @@ Pop-Location
 
 响应中的 `weight`、`closed_loop`、`pairs`、`unreachable`、`component`、
 `matrix_build_ms` 和 `matrix_lookup_ms` 分别表示本次口径、行程模型、逐对距离、
-不可达点对、连通清洗统计和矩阵缓存耗时。
+不可达点对、连通清洗统计和矩阵缓存耗时；`stay_minutes_by_stop` 按返回顺序给出
+每个景点的停留分钟数。`stay_minutes` 与 `attractions` 一一对应，优先于
+`stay_minutes_per_stop`。
 
 ## 顺序优化实验
 
@@ -447,14 +531,15 @@ python .\scripts\run_order_experiment.py --no-figures
 - `figures/detour_ratio_hist.png`：路网距离/直线距离比值分布；
 - `figures/weight_order_overlap.png`：距离/时间口径的顺序重合度。
 
-图表由 `matplotlib` 生成，已列入 `backend/requirements.txt`；如果当前环境尚未安装，
+图表由 `matplotlib` 生成，已列入 `backend/requirements.txt`；如果环境未安装，
 脚本会跳过图表并保留 CSV/JSON，不会中断实验。
 
 本次结项自检已在西湖演示图跑通默认的 12 次运行（5/8/10 个景点 × 距离/时间 ×
 开放/闭环），并确认同一组点的四种组合复用同一个 `matrix_key`；对应的
 `west_lake_order.csv`、`west_lake_order_runs.jsonl` 和
-`west_lake_weight_comparison.csv` 已生成。当前 `zyourroad` 环境尚未安装
-`matplotlib`，因此图表目录需要安装依赖后重新运行才能生成。
+`west_lake_weight_comparison.csv` 已生成。`figures/` 下的
+`gap_by_size.png`、`solve_time_by_size.png`、`detour_ratio_hist.png` 和
+`weight_order_overlap.png` 也已生成，可直接用于报告和答辩展示。
 
 这些输出对应开题中的 P1（路网/直线比值）、P2（Gap 与 2-opt 改进）、
 P3（矩阵/求解耗时）、P4（距离/时间口径差异）和 P5（吸附距离与强连通清洗）。

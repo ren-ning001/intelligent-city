@@ -37,6 +37,7 @@ from .models import (
 )
 from .order_optimizer import optimize_open_tour
 from .osm_service import get_osm_service
+from .scenic_metadata import scenic_spot_catalog
 
 
 settings = get_settings()
@@ -70,6 +71,33 @@ def _bad_request(error: Exception) -> HTTPException:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     osm_service = get_osm_service()
+    demo_status = osm_service.demo_status()
+    regions: list[dict[str, Any]] = []
+    data_warnings: list[str] = []
+    for region in osm_service.offline_regions.regions:
+        status = region.status
+        available = status["status"] == "ready"
+        regions.append(
+            {
+                "id": region.region_id,
+                "name": region.name,
+                "available": available,
+                "status": status["status"],
+                "detail": status["detail"],
+                "size_bytes": status["size_bytes"],
+            }
+        )
+        if not available:
+            data_warnings.append(
+                f"{region.name}离线包未就绪：{status['detail']}"
+            )
+    if not demo_status["ready"]:
+        data_warnings.append(str(demo_status["detail"]))
+
+    agent_checks = get_agent_service().startup_checks()
+    if not agent_checks["ready"]:
+        data_warnings.extend(agent_checks["issues"])
+
     return {
         "status": "ok",
         "service": settings.app_name,
@@ -90,14 +118,14 @@ def health() -> dict[str, Any]:
             if path.is_file()
         ),
         "supported_categories": osm_service.supported_categories(),
-        "offline_regions": [
-            {
-                "id": region.region_id,
-                "name": region.name,
-                "available": region.available,
-            }
-            for region in osm_service.offline_regions.regions
-        ],
+        "demo_cache": demo_status,
+        "data_ready": bool(
+            demo_status["ready"] or any(item["available"] for item in regions)
+        ),
+        "data_warnings": data_warnings,
+        "agent_ready": agent_checks["ready"],
+        "agent_checks": agent_checks,
+        "offline_regions": regions,
     }
 
 
@@ -119,6 +147,13 @@ async def search_locations(request: LocationSearchRequest) -> LocationSearchResu
         )
     except Exception as error:
         raise _bad_request(error) from error
+
+
+@app.get("/api/scenic/spots")
+def scenic_spots() -> dict[str, Any]:
+    """返回可用于默认停留时长和开放时间提示的景区目录。"""
+    spots = scenic_spot_catalog()
+    return {"total": len(spots), "spots": spots}
 
 
 @app.post("/api/pois/search", response_model=PoiSearchResult)
@@ -172,14 +207,39 @@ async def list_agent_sessions() -> ConversationList:
 async def get_agent_session(session_id: str) -> ConversationHistory:
     try:
         store = get_conversation_store()
-        messages, events = await asyncio.gather(
+        messages, events, snapshot = await asyncio.gather(
             run_in_threadpool(store.messages, session_id),
             run_in_threadpool(store.events, session_id),
+            run_in_threadpool(store.latest_route_snapshot, session_id),
         )
+        route = None
+        route_stops = []
+        poi_result = None
+        if snapshot is not None:
+            try:
+                route = RouteResult.model_validate(snapshot.get("route"))
+            except (TypeError, ValueError):
+                route = None
+            raw_stops = snapshot.get("route_stops")
+            if isinstance(raw_stops, list):
+                for item in raw_stops:
+                    try:
+                        route_stops.append(GeocodeResult.model_validate(item))
+                    except (TypeError, ValueError):
+                        continue
+            raw_poi = snapshot.get("poi_result")
+            if isinstance(raw_poi, dict):
+                try:
+                    poi_result = PoiSearchResult.model_validate(raw_poi)
+                except (TypeError, ValueError):
+                    poi_result = None
         return ConversationHistory(
             session_id=session_id,
             messages=messages,
             traces=_stored_traces(events),
+            route=route,
+            route_stops=route_stops,
+            poi_result=poi_result,
         )
     except Exception as error:
         raise _bad_request(error) from error

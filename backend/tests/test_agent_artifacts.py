@@ -183,6 +183,99 @@ def test_only_published_itinerary_replaces_exploratory_routes() -> None:
     assert len(published.transfers) == 1
 
 
+def test_published_route_maps_back_to_geocoded_stop_names() -> None:
+    collector = AgentArtifactCollector()
+    places = [
+        {
+            "latitude": 30.24384,
+            "longitude": 120.13421,
+            "query": "苏堤春晓",
+            "display_name": "苏堤春晓, 西湖景区, 杭州市",
+            "opening_hours": "全天开放",
+            "suggested_stay_minutes": 90,
+        },
+        {
+            "latitude": 30.23439,
+            "longitude": 120.13739,
+            "query": "花港观鱼",
+            "display_name": "花港观鱼, 西湖景区, 杭州市",
+            "opening_hours": "08:00-17:00",
+            "suggested_stay_minutes": 60,
+        },
+    ]
+    for index, place in enumerate(places):
+        call_id = f"geo-{index}"
+        collector.ingest(
+            "session.event",
+            _event(
+                "tool/call",
+                {
+                    "callId": call_id,
+                    "name": "mcp__zyourroad__geocode_location",
+                },
+            ),
+        )
+        collector.ingest(
+            "session.event",
+            _event(
+                "tool/result",
+                {
+                    "message": {
+                        "source": {"callId": call_id},
+                        "content": [
+                            {"type": "text", "text": json.dumps(place)}
+                        ],
+                    }
+                },
+            ),
+        )
+
+    route = {
+        "distance_m": 946.4,
+        "estimated_duration_min": 11.8,
+        "network_type": "walk",
+        "visited_points": [
+            {"latitude": place["latitude"], "longitude": place["longitude"]}
+            for place in places
+        ],
+        "geometry": {
+            "type": "LineString",
+            "coordinates": [[120.13421, 30.24384], [120.13739, 30.23439]],
+        },
+        "segments": [],
+    }
+    collector.ingest(
+        "session.event",
+        _event(
+            "tool/call",
+            {
+                "callId": "publish-1",
+                "name": "mcp__zyourroad__publish_tourism_itinerary",
+            },
+        ),
+    )
+    collector.ingest(
+        "session.event",
+        _event(
+            "tool/result",
+            {
+                "message": {
+                    "source": {"callId": "publish-1"},
+                    "content": [{"type": "text", "text": json.dumps(route)}],
+                }
+            },
+        ),
+    )
+
+    stops = collector.route_stops
+    assert [stop.display_name.split(",")[0] for stop in stops] == [
+        "苏堤春晓",
+        "花港观鱼",
+    ]
+    assert stops[1].opening_hours == "08:00-17:00"
+    assert stops[1].suggested_stay_minutes == 60
+
+
 def test_unrelated_tool_result_is_ignored() -> None:
     collector = AgentArtifactCollector()
     collector.ingest(

@@ -85,6 +85,34 @@ def test_conversation_store_rejects_path_traversal(
         conversation_store.append("../escape", "user", "不应写入")
 
 
+def test_route_snapshot_roundtrip(
+    conversation_store: ConversationStore,
+) -> None:
+    route = {
+        "distance_m": 1200.0,
+        "estimated_duration_min": 15.0,
+        "network_type": "walk",
+        "weight": "length",
+        "closed_loop": False,
+        "visited_points": [
+            {"latitude": 30.25, "longitude": 120.15},
+            {"latitude": 30.24, "longitude": 120.14},
+        ],
+        "geometry": {
+            "type": "LineString",
+            "coordinates": [[120.15, 30.25], [120.14, 30.24]],
+        },
+        "segments": [],
+    }
+
+    conversation_store.append_route_snapshot("session-route", route)
+    snapshot = conversation_store.latest_route_snapshot("session-route")
+
+    assert snapshot is not None
+    assert snapshot["route"]["distance_m"] == 1200.0
+    assert conversation_store.routes_path("session-route").is_file()
+
+
 def test_agent_startup_failure_is_still_saved(
     conversation_store: ConversationStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -147,6 +175,25 @@ def test_conversation_history_api(
         "get_conversation_store",
         lambda: conversation_store,
     )
+    conversation_store.append_route_snapshot(
+        "session-api",
+        {
+            "distance_m": 3200.0,
+            "estimated_duration_min": 40.0,
+            "network_type": "walk",
+            "weight": "length",
+            "closed_loop": False,
+            "visited_points": [
+                {"latitude": 30.25, "longitude": 120.15},
+                {"latitude": 30.24, "longitude": 120.14},
+            ],
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[120.15, 30.25], [120.14, 30.24]],
+            },
+            "segments": [],
+        },
+    )
 
     with TestClient(main_module.app) as client:
         sessions_response = client.get("/api/agent/sessions")
@@ -163,5 +210,6 @@ def test_conversation_history_api(
         "已收到。",
     ]
     assert history_response.json()["traces"][0]["status"] == "completed"
+    assert history_response.json()["route"]["distance_m"] == 3200.0
     assert events_response.status_code == 200
     assert len(events_response.json()["events"]) == 2

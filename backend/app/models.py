@@ -22,6 +22,10 @@ class GeocodeRequest(BaseModel):
 class GeocodeResult(Coordinate):
     query: str
     display_name: str
+    suggested_stay_minutes: int | None = Field(default=None, ge=0, le=1440)
+    opening_hours: str | None = None
+    scenic_area: str | None = None
+    scenic_note: str | None = None
 
 
 class LocationSearchRequest(BaseModel):
@@ -57,6 +61,10 @@ class PoiFeature(BaseModel):
     categories: dict[str, Any]
     latitude: float
     longitude: float
+    suggested_stay_minutes: int | None = Field(default=None, ge=0, le=1440)
+    opening_hours: str | None = None
+    scenic_area: str | None = None
+    scenic_note: str | None = None
 
 
 class PoiSearchResult(BaseModel):
@@ -80,7 +88,24 @@ class RouteRequest(BaseModel):
     network_type: NetworkType = "walk"
     weight: WeightKind = "length"
     closed_loop: bool = False
+    stay_minutes_per_stop: float = Field(default=0.0, ge=0.0, le=1440.0)
+    stay_minutes: list[float] | None = Field(default=None, max_length=17)
+    max_duration_min: float | None = Field(default=None, ge=1.0)
     search_radius_m: int = Field(default=5000, ge=500, le=10_000)
+
+    @model_validator(mode="after")
+    def validate_stay_minutes(self) -> "RouteRequest":
+        if self.stay_minutes is None:
+            return self
+        expected = len(self.waypoints) + 1
+        if len(self.stay_minutes) != expected:
+            raise ValueError(
+                f"stay_minutes 需要{expected}个值（每个途经点和终点一个），"
+                f"实际{len(self.stay_minutes)}个"
+            )
+        if any(value < 0 or value > 1440 for value in self.stay_minutes):
+            raise ValueError("stay_minutes 必须是0到1440分钟之间的数字")
+        return self
 
 
 class ItineraryRequest(BaseModel):
@@ -88,6 +113,9 @@ class ItineraryRequest(BaseModel):
     break_before_indexes: list[int] = Field(default_factory=list, max_length=5)
     network_type: NetworkType = "walk"
     weight: WeightKind = "length"
+    stay_minutes_per_stop: float = Field(default=0.0, ge=0.0, le=1440.0)
+    stay_minutes: list[float] | None = Field(default=None, max_length=14)
+    max_duration_min: float | None = Field(default=None, ge=1.0)
     search_radius_m: int = Field(default=5000, ge=500, le=10_000)
 
     @model_validator(mode="after")
@@ -101,12 +129,28 @@ class ItineraryRequest(BaseModel):
             for start, end in zip(boundaries[:-1], boundaries[1:], strict=True)
         ):
             raise ValueError("每个连续步行段至少需要两个地点")
+        if self.stay_minutes is not None:
+            expected = len(self.points) - 1
+            if len(self.stay_minutes) != expected:
+                raise ValueError(
+                    f"stay_minutes 需要{expected}个值（第一个地点之后的每个地点一个），"
+                    f"实际{len(self.stay_minutes)}个"
+                )
+            if any(value < 0 or value > 1440 for value in self.stay_minutes):
+                raise ValueError("stay_minutes 必须是0到1440分钟之间的数字")
         return self
 
 
 class RouteResult(BaseModel):
     distance_m: float
     estimated_duration_min: float
+    stay_minutes_per_stop: float = 0.0
+    stay_minutes_by_stop: list[float] = Field(default_factory=list, max_length=16)
+    total_stay_minutes: float = 0.0
+    total_duration_min: float | None = None
+    max_duration_min: float | None = None
+    within_budget: bool | None = None
+    over_budget_min: float = 0.0
     network_type: NetworkType
     weight: WeightKind = "length"
     closed_loop: bool = False
@@ -130,6 +174,7 @@ class RouteContextStop(BaseModel):
     name: str = Field(max_length=120)
     latitude: float
     longitude: float
+    stay_minutes: float = Field(default=0.0, ge=0.0, le=1440.0)
 
 
 class RouteContextSegment(BaseModel):
@@ -143,6 +188,11 @@ class RouteContext(BaseModel):
 
     distance_m: float = Field(ge=0)
     estimated_duration_min: float = Field(ge=0)
+    stay_minutes_per_stop: float = Field(default=0.0, ge=0)
+    stay_minutes_by_stop: list[float] = Field(default_factory=list, max_length=20)
+    total_duration_min: float | None = Field(default=None, ge=0)
+    max_duration_min: float | None = Field(default=None, ge=0)
+    within_budget: bool | None = None
     network_type: NetworkType = "walk"
     weight: WeightKind = "length"
     closed_loop: bool = False
@@ -162,6 +212,7 @@ class ChatResponse(BaseModel):
     answer: str
     finish_reason: str | None = None
     route: RouteResult | None = None
+    route_stops: list[GeocodeResult] = Field(default_factory=list, max_length=17)
     poi_result: PoiSearchResult | None = None
 
 
@@ -195,6 +246,9 @@ class ConversationHistory(BaseModel):
     session_id: str
     messages: list[ConversationMessage]
     traces: list[ConversationTrace] = Field(default_factory=list)
+    route: RouteResult | None = None
+    route_stops: list[GeocodeResult] = Field(default_factory=list, max_length=17)
+    poi_result: PoiSearchResult | None = None
 
 
 class ToolEventRecord(BaseModel):
@@ -224,6 +278,9 @@ class OptimizeRequest(BaseModel):
     attraction_names: list[str] = Field(default_factory=list, max_length=15)
     weight: WeightKind = "length"
     closed_loop: bool = False
+    stay_minutes_per_stop: float = Field(default=0.0, ge=0.0, le=1440.0)
+    stay_minutes: list[float] | None = Field(default=None, max_length=15)
+    max_duration_min: float | None = Field(default=None, ge=1.0)
     network_type: NetworkType = "walk"
     search_radius_m: int = Field(default=5000, ge=500, le=10_000)
 
@@ -231,6 +288,11 @@ class OptimizeRequest(BaseModel):
     def names_match_attractions(self) -> "OptimizeRequest":
         if self.attraction_names and len(self.attraction_names) != len(self.attractions):
             raise ValueError("景点名称数量必须与景点坐标一致")
+        if self.stay_minutes is not None:
+            if len(self.stay_minutes) != len(self.attractions):
+                raise ValueError("stay_minutes 数量必须与景点坐标一致")
+            if any(value < 0 or value > 1440 for value in self.stay_minutes):
+                raise ValueError("stay_minutes 必须是0到1440分钟之间的数字")
         return self
 
 
@@ -289,6 +351,10 @@ class OrderAlgorithmResult(BaseModel):
     cost_unit: Literal["m", "s"]
     cost_m: float
     cost_s: float
+    stay_minutes: float = 0.0
+    total_duration_min: float | None = None
+    within_budget: bool | None = None
+    over_budget_min: float = 0.0
     elapsed_ms: float
     gap_percent: float | None = None
     improvement_percent: float | None = None
@@ -297,10 +363,17 @@ class OrderAlgorithmResult(BaseModel):
 
 class OptimizeResult(BaseModel):
     matrix_key: str
+    stay_minutes_by_stop: list[float] = Field(default_factory=list, max_length=15)
     network_cache_key: str
     preferred_algorithm: AlgorithmName = "held_karp"
     weight: WeightKind = "length"
     closed_loop: bool = False
+    network_type: NetworkType = "walk"
+    stay_minutes_per_stop: float = 0.0
+    total_stay_minutes: float = 0.0
+    max_duration_min: float | None = None
+    within_budget: bool | None = None
+    over_budget_min: float = 0.0
     cache_hit: bool
     matrix_elapsed_ms: float
     matrix_build_ms: float = 0.0

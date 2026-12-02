@@ -26,6 +26,7 @@ class ConversationStore:
 
     filename = "zyourroad-chat.jsonl"
     events_filename = "zyourroad-events.jsonl"
+    routes_filename = "zyourroad-routes.jsonl"
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -47,6 +48,9 @@ class ConversationStore:
 
     def events_path(self, session_id: str) -> Path:
         return self.session_dir(session_id) / self.events_filename
+
+    def routes_path(self, session_id: str) -> Path:
+        return self.session_dir(session_id) / self.routes_filename
 
     def _append_record(self, path: Path, record: dict[str, Any]) -> None:
         with self._lock:
@@ -89,6 +93,45 @@ class ConversationStore:
         }
         self._append_record(self.events_path(session_id), record)
         return record
+
+    def append_route_snapshot(
+        self,
+        session_id: str,
+        route: dict[str, Any],
+        poi_result: dict[str, Any] | None = None,
+        route_stops: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """保存本轮最终路线，供切换历史会话时恢复地图。"""
+        record = {
+            "id": str(uuid.uuid4()),
+            "route": route,
+            "route_stops": route_stops or [],
+            "poi_result": poi_result,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        self._append_record(self.routes_path(session_id), record)
+        return record
+
+    def latest_route_snapshot(
+        self,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        path = self.routes_path(session_id)
+        if not path.is_file():
+            return None
+        latest: dict[str, Any] | None = None
+        with self._lock, path.open("r", encoding="utf-8") as file:
+            for line in file:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and isinstance(record.get("route"), dict)
+                ):
+                    latest = record
+        return latest
 
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         path = self.transcript_path(session_id)

@@ -113,6 +113,17 @@ onBeforeUnmount(() => {
           <span>
             <strong>{{ location.display_name.split(',')[0] }}</strong>
             <small>{{ location.display_name }}</small>
+            <em v-if="location.suggested_stay_minutes || location.scenic_note">
+              <template v-if="location.suggested_stay_minutes">
+                建议停留 {{ location.suggested_stay_minutes }} 分钟
+              </template>
+              <template v-if="location.opening_hours">
+                · {{ location.opening_hours }}
+              </template>
+              <template v-if="location.scenic_note">
+                · {{ location.scenic_note }}
+              </template>
+            </em>
           </span>
         </button>
         <div v-if="!loading && !suggestions.length" class="location-search__empty">
@@ -228,6 +239,15 @@ onBeforeUnmount(() => {
   margin-top: 3px;
   color: rgba(40, 61, 112, 0.46);
   font-size: 8px;
+}
+
+.location-search__results em {
+  display: block;
+  margin-top: 3px;
+  color: rgba(41, 73, 173, 0.72);
+  font-size: 8px;
+  font-style: normal;
+  font-weight: 600;
 }
 
 .location-search__empty {

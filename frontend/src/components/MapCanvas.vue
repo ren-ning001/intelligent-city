@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import 'maplibre-gl/dist/maplibre-gl.css'
 import {
   GeoJSONSource,
   LngLatBounds,

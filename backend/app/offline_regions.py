@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .data_integrity import describe_file, file_size, validate_pbf
 from .models import Coordinate
 
 
@@ -23,7 +24,16 @@ class OfflineRegion:
 
     @property
     def available(self) -> bool:
-        return self.pbf_path.is_file() and self.pbf_path.stat().st_size > 0
+        """只有真实可解析的 PBF 才算可用，LFS 指针和空文件都不算。"""
+        return validate_pbf(self.pbf_path)[0]
+
+    @property
+    def status(self) -> dict[str, Any]:
+        return describe_file(self.pbf_path, validate_pbf, "PBF 文件")
+
+    @property
+    def size_bytes(self) -> int:
+        return file_size(self.pbf_path)
 
     def contains_circle(self, center: Coordinate, radius_m: float) -> bool:
         min_lon, min_lat, max_lon, max_lat = self.bounds

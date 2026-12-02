@@ -18,16 +18,48 @@ export interface HealthStatus {
   zyourroad_conversation_files: number
   zyourroad_event_files: number
   supported_categories: string[]
+  data_ready?: boolean
+  data_warnings?: string[]
+  demo_cache?: {
+    ready: boolean
+    status: string
+    detail: string
+    manifest?: string
+    files?: Array<{
+      name?: string
+      label: string
+      path: string
+      status: string
+      detail: string
+      size_bytes: number
+    }>
+  }
+  agent_ready?: boolean
+  agent_checks?: {
+    ready: boolean
+    deepseek_configured: boolean
+    dsh_patch_present: boolean
+    session_dir_writable: boolean
+    sdk_importable: boolean
+    issues: string[]
+  }
   offline_regions: Array<{
     id: string
     name: string
     available: boolean
+    status?: string
+    detail?: string
+    size_bytes?: number
   }>
 }
 
 export interface GeocodeResult extends Coordinate {
   query: string
   display_name: string
+  suggested_stay_minutes?: number | null
+  opening_hours?: string | null
+  scenic_area?: string | null
+  scenic_note?: string | null
 }
 
 export interface LocationSearchResult {
@@ -42,6 +74,10 @@ export interface PoiFeature {
   categories: Record<string, boolean>
   latitude: number
   longitude: number
+  suggested_stay_minutes?: number | null
+  opening_hours?: string | null
+  scenic_area?: string | null
+  scenic_note?: string | null
 }
 
 export interface PoiSearchResult {
@@ -64,6 +100,13 @@ export interface RouteSegment {
 export interface RouteResult {
   distance_m: number
   estimated_duration_min: number
+  stay_minutes_per_stop?: number
+  stay_minutes_by_stop?: number[]
+  total_stay_minutes?: number
+  total_duration_min?: number | null
+  max_duration_min?: number | null
+  within_budget?: boolean | null
+  over_budget_min?: number
   network_type: NetworkType
   weight: WeightKind
   closed_loop: boolean
@@ -118,6 +161,9 @@ export interface ConversationHistory {
     created_at: string
   }>
   traces: AgentTrace[]
+  route?: RouteResult | null
+  route_stops?: GeocodeResult[] | null
+  poi_result?: PoiSearchResult | null
 }
 
 export interface ChatResponse {
@@ -125,6 +171,7 @@ export interface ChatResponse {
   answer: string
   finish_reason?: string | null
   route?: RouteResult | null
+  route_stops?: GeocodeResult[] | null
   poi_result?: PoiSearchResult | null
 }
 
@@ -143,6 +190,10 @@ export interface OrderAlgorithmResult {
   cost_unit: CostUnit
   cost_m: number
   cost_s: number
+  stay_minutes?: number
+  total_duration_min?: number | null
+  within_budget?: boolean | null
+  over_budget_min?: number
   elapsed_ms: number
   gap_percent: number | null
   improvement_percent: number | null
@@ -182,6 +233,7 @@ export interface RouteContextStop {
   index: number
   name: string
   latitude: number
+  stay_minutes?: number
   longitude: number
 }
 
@@ -194,6 +246,11 @@ export interface RouteContextSegment {
 export interface RouteContext {
   distance_m: number
   estimated_duration_min: number
+  stay_minutes_by_stop?: number[]
+  stay_minutes_per_stop?: number
+  total_duration_min?: number | null
+  max_duration_min?: number | null
+  within_budget?: boolean | null
   network_type: NetworkType
   weight: WeightKind
   closed_loop: boolean
@@ -208,6 +265,13 @@ export interface OptimizeResult {
   preferred_algorithm: AlgorithmName
   weight: WeightKind
   closed_loop: boolean
+  network_type: NetworkType
+  stay_minutes_by_stop?: number[]
+  stay_minutes_per_stop?: number
+  total_stay_minutes?: number
+  max_duration_min?: number | null
+  within_budget?: boolean | null
+  over_budget_min?: number
   cache_hit: boolean
   matrix_elapsed_ms: number
   matrix_build_ms: number

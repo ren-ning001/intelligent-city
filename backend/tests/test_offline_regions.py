@@ -6,12 +6,15 @@ from backend.app.models import Coordinate
 from backend.app.offline_regions import OfflineRegionCatalog
 
 
+PBF_HEADER = b"\x00\x00\x00\x0d\x0a\x07OSMHeader" + b"\x00" * 128
+
+
 def _write_catalog(tmp_path) -> OfflineRegionCatalog:
     regions_dir = tmp_path / "regions"
     (regions_dir / "large" / "source").mkdir(parents=True)
     (regions_dir / "small" / "source").mkdir(parents=True)
-    (regions_dir / "large" / "source" / "large.osm.pbf").write_bytes(b"pbf")
-    (regions_dir / "small" / "source" / "small.osm.pbf").write_bytes(b"pbf")
+    (regions_dir / "large" / "source" / "large.osm.pbf").write_bytes(PBF_HEADER)
+    (regions_dir / "small" / "source" / "small.osm.pbf").write_bytes(PBF_HEADER)
     (regions_dir / "catalog.json").write_text(
         json.dumps(
             {

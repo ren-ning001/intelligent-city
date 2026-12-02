@@ -250,6 +250,11 @@ textarea:focus-visible {
   font-size: 9px;
 }
 
+.poi-card__stay {
+  color: rgba(41, 73, 173, 0.72) !important;
+  font-weight: 600;
+}
+
 .poi-card__add {
   display: flex;
   width: 100%;
@@ -300,7 +305,7 @@ textarea:focus-visible {
 
 .window-dock {
   position: absolute;
-  z-index: 1200;
+  z-index: 2147483000;
   bottom: 20px;
   left: 50%;
   display: flex;

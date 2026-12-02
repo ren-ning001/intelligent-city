@@ -1,10 +1,22 @@
 .venv/
 .dsh-home/
 .env
+.DS_Store
 __pycache__/
 .pytest_cache/
 *.py[cod]
 *.log
 frontend/node_modules/
 frontend/dist/
+plugins/**/node_modules/
+
+# Local exports and generated caches are reproducible; do not publish them.
+zyourroad-*.csv
+zyourroad-*.geojson
+zyourroad-*.gpx
 Datasets/runtime/dsh-resources/
+Datasets/runtime/networks/
+Datasets/runtime/pois/
+Datasets/runtime/matrices/
+Datasets/runtime/geocode.json
+*.download

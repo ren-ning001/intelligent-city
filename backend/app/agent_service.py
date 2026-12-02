@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
+import os
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -10,7 +13,13 @@ from deepseek_harness.errors import JsonRpcError
 
 from .config import Settings, get_settings
 from .conversation_store import ConversationStore, get_conversation_store
-from .models import ChatResponse, PoiSearchResult, RouteContext, RouteResult
+from .models import (
+    ChatResponse,
+    GeocodeResult,
+    PoiSearchResult,
+    RouteContext,
+    RouteResult,
+)
 
 
 NotificationCallback = Callable[[dict[str, Any]], None]
@@ -32,12 +41,45 @@ def _route_context_block(context: RouteContext) -> str:
         "上下文没有给出的算法细节不要编造；来源不是 optimize/agent 时，"
         "不要声称做过 TSP、2-opt 或算法对比。",
         f"- 出行方式：{network}；优化口径：{weight}；{loop}",
-        (
-            f"- 总距离：{context.distance_m / 1000:.2f} km；"
-            f"预计时间：{context.estimated_duration_min:.1f} 分钟；"
-            f"来源：{context.source}"
-        ),
     ]
+    total_duration = (
+        context.total_duration_min
+        if context.total_duration_min is not None
+        else context.estimated_duration_min
+    )
+    stay_values = [stop.stay_minutes for stop in context.stops[1:]]
+    has_per_stop_stays = bool(stay_values) and any(
+        abs(value - context.stay_minutes_per_stop) > 0.01
+        for value in stay_values
+    )
+    stay_label = (
+        "停留：按景点单独设置"
+        if has_per_stop_stays
+        else f"每站停留：{context.stay_minutes_per_stop:.1f} 分钟"
+    )
+    lines.append(
+        f"- 总距离：{context.distance_m / 1000:.2f} km；"
+        f"纯通行时间：{context.estimated_duration_min:.1f} 分钟；"
+        f"{stay_label}；"
+        f"总时长：{total_duration:.1f} 分钟；"
+        f"来源：{context.source}"
+    )
+    if has_per_stop_stays:
+        lines.append(
+            "- 各站停留："
+            + "、".join(
+                f"{stop.name} {stop.stay_minutes:.0f} 分钟"
+                for stop in context.stops[1:]
+            )
+        )
+    if context.max_duration_min is not None:
+        budget_state = (
+            "在预算内" if context.within_budget is not False else "超出预算"
+        )
+        lines.append(
+            f"- 总时长上限：{context.max_duration_min:.0f} 分钟；"
+            f"状态：{budget_state}"
+        )
     if context.stops:
         lines.append(
             "- 访问顺序："
@@ -93,6 +135,7 @@ class AgentArtifactCollector:
         self._tool_names: dict[str, str] = {}
         self._exploratory_routes: list[RouteResult] = []
         self._committed_route: RouteResult | None = None
+        self._known_places: list[GeocodeResult] = []
         self.poi_result: PoiSearchResult | None = None
 
     @property
@@ -104,6 +147,53 @@ class AgentArtifactCollector:
             if self._exploratory_routes
             else None
         )
+
+    def _remember_place(self, place: GeocodeResult) -> None:
+        for existing in self._known_places:
+            if (
+                abs(existing.latitude - place.latitude) < 1e-5
+                and abs(existing.longitude - place.longitude) < 1e-5
+            ):
+                return
+        self._known_places.append(place)
+
+    @property
+    def route_stops(self) -> list[GeocodeResult]:
+        """把最终路线的点按顺序映射回本轮工具返回的真实地点名称。"""
+        route = self.route
+        if route is None:
+            return []
+        points = list(route.visited_points)
+        if (
+            len(points) >= 2
+            and abs(points[0].latitude - points[-1].latitude) < 1e-7
+            and abs(points[0].longitude - points[-1].longitude) < 1e-7
+        ):
+            points = points[:-1]
+        stops: list[GeocodeResult] = []
+        for index, point in enumerate(points):
+            matched = next(
+                (
+                    place
+                    for place in self._known_places
+                    if abs(place.latitude - point.latitude) < 1e-5
+                    and abs(place.longitude - point.longitude) < 1e-5
+                ),
+                None,
+            )
+            if matched is not None:
+                stops.append(matched)
+                continue
+            label = "起点" if index == 0 else f"地点{index + 1}"
+            stops.append(
+                GeocodeResult(
+                    query=label,
+                    display_name=label,
+                    latitude=point.latitude,
+                    longitude=point.longitude,
+                )
+            )
+        return stops
 
     def ingest(self, method: str, payload: dict[str, Any]) -> None:
         if method != "session.event":
@@ -164,6 +254,21 @@ class AgentArtifactCollector:
                     self._exploratory_routes.append(route)
             elif name.endswith("__search_tourism_pois"):
                 self.poi_result = PoiSearchResult.model_validate(result)
+                for poi in self.poi_result.pois:
+                    self._remember_place(
+                        GeocodeResult(
+                            query=poi.name,
+                            display_name=poi.name,
+                            latitude=poi.latitude,
+                            longitude=poi.longitude,
+                            suggested_stay_minutes=poi.suggested_stay_minutes,
+                            opening_hours=poi.opening_hours,
+                            scenic_area=poi.scenic_area,
+                            scenic_note=poi.scenic_note,
+                        )
+                    )
+            elif name.endswith("__geocode_location"):
+                self._remember_place(GeocodeResult.model_validate(result))
         except ValueError:
             return
 
@@ -182,12 +287,81 @@ class AgentService:
         self._lock = threading.RLock()
         self._active_sessions: set[str] = set()
 
+    def startup_checks(self) -> dict[str, Any]:
+        """在不启动 DSH 子进程的情况下检查 Agent 是否具备运行条件。"""
+        issues: list[str] = []
+        deepseek_configured = self.settings.deepseek_configured
+        if not deepseek_configured:
+            issues.append(
+                "尚未设置 DeepSeek API 密钥；请在 .env 或启动环境中配置后重启后端"
+            )
+
+        patch_present = self.settings.dsh_patch.is_file()
+        if not patch_present:
+            issues.append(f"DSH 插件 Patch 不存在：{self.settings.dsh_patch}")
+
+        session_dir = self.settings.dsh_sessions_dir
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+            session_dir_writable = os.access(session_dir, os.W_OK)
+        except OSError:
+            session_dir_writable = False
+        if not session_dir_writable:
+            issues.append(f"DSH 会话目录不可写：{session_dir}")
+
+        sdk_importable = (
+            importlib.util.find_spec("deepseek_harness") is not None
+        )
+        if not sdk_importable:
+            issues.append(
+                "未安装 deepseek-harness-sdk；"
+                "请安装 backend/requirements.txt"
+            )
+
+        mcp_importable = True
+        try:
+            importlib.import_module("backend.app.mcp_server")
+        except Exception as error:
+            mcp_importable = False
+            issues.append(
+                "MCP 服务无法导入，Agent 将看不到地理工具："
+                f"{type(error).__name__}: {error}"
+            )
+
+        mcp_client_path = (
+            self.settings.dsh_home
+            / "profiles"
+            / self.settings.dsh_profile
+            / "node_modules"
+            / "@deepseek-ai"
+            / "dsh-mcp-client"
+            / "package.json"
+        )
+        mcp_client_present = mcp_client_path.is_file()
+        if not mcp_client_present:
+            issues.append(
+                "DSH MCP 客户端未安装到当前 profile；请运行："
+                f"dsh plugin --profile {self.settings.dsh_profile} add "
+                "@deepseek-ai/dsh-mcp-client@0.2.2-rc.2"
+            )
+
+        return {
+            "ready": not issues,
+            "deepseek_configured": deepseek_configured,
+            "dsh_patch_present": patch_present,
+            "session_dir_writable": session_dir_writable,
+            "sdk_importable": sdk_importable,
+            "mcp_importable": mcp_importable,
+            "mcp_client_present": mcp_client_present,
+            "issues": issues,
+        }
+
     def _get_harness(self) -> DeepSeekHarness:
         api_key = self.settings.deepseek_api_key
         if api_key is None or not api_key.get_secret_value().strip():
             raise RuntimeError(
-                "尚未设置 DEEPSEEK_API_KEY。请在启动后端前通过环境变量注入，"
-                "不要把密钥写入源码或提交到Git。"
+                "尚未设置 DeepSeek API 密钥（DEEPSEEK_API_KEY）。请在启动后端前"
+                "通过环境变量注入，不要把密钥写入源码或提交到Git。"
             )
         if not self.settings.dsh_patch.is_file():
             raise RuntimeError(f"DSH插件Patch不存在：{self.settings.dsh_patch}")
@@ -288,6 +462,7 @@ class AgentService:
                     answer=result.final_response,
                     finish_reason=result.finish_reason,
                     route=artifacts.route,
+                    route_stops=artifacts.route_stops,
                     poi_result=artifacts.poi_result,
                 )
                 self.conversations.append(
@@ -295,13 +470,24 @@ class AgentService:
                     "agent",
                     response.answer or "Agent已完成处理，但没有返回文本。",
                 )
+                if response.route is not None:
+                    self.conversations.append_route_snapshot(
+                        session_id,
+                        response.route.model_dump(mode="json"),
+                        (
+                            response.poi_result.model_dump(mode="json")
+                            if response.poi_result is not None
+                            else None
+                        ),
+                        [stop.model_dump(mode="json") for stop in response.route_stops],
+                    )
                 return response
             except Exception as error:
-                self.conversations.append(
-                    session_id,
-                    "system",
-                    f"请求失败：{type(error).__name__}",
-                )
+                detail = " ".join(str(error).split())
+                text = f"请求失败：{type(error).__name__}"
+                if detail:
+                    text = f"{text}；{detail}"
+                self.conversations.append(session_id, "system", text[:500])
                 raise
 
     def close(self) -> None:
