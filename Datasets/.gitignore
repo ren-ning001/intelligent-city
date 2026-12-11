@@ -1,5 +1,6 @@
 cache/
 runtime/diagnostics/
+runtime/shade/
 __pycache__/
 *.py[cod]
 *.log

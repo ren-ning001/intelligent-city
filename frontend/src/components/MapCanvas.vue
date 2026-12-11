@@ -8,10 +8,12 @@ import {
   Marker,
   NavigationControl,
 } from 'maplibre-gl'
-import type { PoiFeature, RouteResult } from '../types'
+import type { PoiFeature, RouteResult, ShadePlanResult } from '../types'
 
 const props = defineProps<{
   route: RouteResult | null
+  baselineRoute?: RouteResult | null
+  shadeAreas?: ShadePlanResult['shade_areas'] | null
   priorRoutes?: RouteResult[]
   pois: PoiFeature[]
 }>()
@@ -25,6 +27,7 @@ let map: Map | null = null
 let loaded = false
 let endpointMarkers: Marker[] = []
 let priorMarkers: Marker[] = []
+let shadeMarkers: Marker[] = []
 
 const emptyCollection = {
   type: 'FeatureCollection' as const,
@@ -59,6 +62,11 @@ function clearMarkers() {
   endpointMarkers = []
   priorMarkers.forEach((marker) => marker.remove())
   priorMarkers = []
+}
+
+function clearShadeMarkers() {
+  shadeMarkers.forEach((marker) => marker.remove())
+  shadeMarkers = []
 }
 
 function markerElement(
@@ -125,6 +133,37 @@ function transferGeoJson() {
       },
     })),
   }
+}
+
+function baselineRouteGeoJson() {
+  if (!props.baselineRoute) return emptyCollection
+  return {
+    type: 'Feature' as const,
+    properties: { kind: 'baseline' },
+    geometry: props.baselineRoute.geometry,
+  }
+}
+
+function shadeAreaGeoJson() {
+  return props.shadeAreas ?? emptyCollection
+}
+
+function shadeFeatureCenter(
+  feature: ShadePlanResult['shade_areas']['features'][number],
+): [number, number] | null {
+  const polygons: number[][][][] = feature.geometry.type === 'MultiPolygon'
+    ? feature.geometry.coordinates as number[][][][]
+    : [feature.geometry.coordinates as number[][][]]
+  const outer = polygons.find((polygon) => polygon[0]?.length)?.[0]
+  if (!outer?.length) return null
+  const totals = outer.reduce<[number, number]>(
+    (result, coordinate: number[]) => [
+      result[0] + Number(coordinate[0]),
+      result[1] + Number(coordinate[1]),
+    ],
+    [0, 0],
+  )
+  return [totals[0] / outer.length, totals[1] / outer.length]
 }
 
 function fitRouteLines(lines: [number, number][][]) {
@@ -198,6 +237,68 @@ function updateRoute() {
   fitRouteLines([...priorLines, ...lines])
 }
 
+function updateShadeLayers() {
+  if (!map || !loaded) return
+  const shadeSource = map.getSource('shade-areas') as GeoJSONSource | undefined
+  const baselineSource = map.getSource('shade-baseline') as GeoJSONSource | undefined
+  const shadeRouteSource = map.getSource('shade-route') as GeoJSONSource | undefined
+  const comparisonVisible = Boolean(
+    props.baselineRoute
+    && props.route
+    && props.shadeAreas,
+  )
+  clearShadeMarkers()
+
+  shadeSource?.setData(shadeAreaGeoJson())
+  baselineSource?.setData(baselineRouteGeoJson())
+  shadeRouteSource?.setData(
+    props.route
+      ? {
+          type: 'Feature',
+          properties: { kind: 'shade' },
+          geometry: props.route.geometry,
+        }
+      : emptyCollection,
+  )
+
+  if (map.getLayer('route-glow')) {
+    map.setLayoutProperty(
+      'route-glow',
+      'visibility',
+      comparisonVisible ? 'none' : 'visible',
+    )
+  }
+  if (map.getLayer('route-line')) {
+    map.setLayoutProperty(
+      'route-line',
+      'visibility',
+      comparisonVisible ? 'none' : 'visible',
+    )
+  }
+  if (comparisonVisible) {
+    shadeMarkers = (props.shadeAreas?.features ?? [])
+      .slice(0, 24)
+      .flatMap((feature) => {
+        const center = shadeFeatureCenter(feature)
+        if (!center) return []
+        const element = document.createElement('div')
+        element.className = 'shade-area-marker'
+        element.title = '建筑阴影覆盖区域'
+        element.textContent = '☂'
+        return [
+          new Marker({ element, anchor: 'center' })
+            .setLngLat(center)
+            .addTo(map!),
+        ]
+      })
+    const lines = [
+      ...routeLines(props.route),
+      ...routeLines(props.baselineRoute),
+    ].filter((line) => line.length)
+    fitRouteLines(lines)
+  }
+}
+
 onMounted(() => {
   if (!container.value) return
   map = new Map({
@@ -239,6 +340,35 @@ onMounted(() => {
     if (!map) return
     loaded = true
     map.addSource('pois', { type: 'geojson', data: poiGeoJson() })
+    map.addSource('shade-areas', {
+      type: 'geojson',
+      data: shadeAreaGeoJson(),
+    })
+    map.addLayer(
+      {
+        id: 'shade-area-fill',
+        type: 'fill',
+        source: 'shade-areas',
+        paint: {
+          'fill-color': '#58759a',
+          'fill-opacity': 0.34,
+        },
+      },
+      'poi-halo',
+    )
+    map.addLayer(
+      {
+        id: 'shade-area-edge',
+        type: 'line',
+        source: 'shade-areas',
+        paint: {
+          'line-color': '#2f4f75',
+          'line-width': 1.3,
+          'line-opacity': 0.78,
+        },
+      },
+      'poi-halo',
+    )
     map.addLayer({
       id: 'poi-halo',
       type: 'circle',
@@ -263,6 +393,8 @@ onMounted(() => {
     })
     map.addSource('prior-route', { type: 'geojson', data: emptyCollection })
     map.addSource('prior-transfers', { type: 'geojson', data: emptyCollection })
+    map.addSource('shade-baseline', { type: 'geojson', data: emptyCollection })
+    map.addSource('shade-route', { type: 'geojson', data: emptyCollection })
     map.addLayer({
       id: 'prior-transfer',
       type: 'line',
@@ -284,6 +416,41 @@ onMounted(() => {
         'line-color': '#5f6b85',
         'line-width': 4,
         'line-opacity': 0.78,
+      },
+    })
+    map.addLayer({
+      id: 'shade-baseline-line',
+      type: 'line',
+      source: 'shade-baseline',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#d6933e',
+        'line-width': 5.2,
+        'line-opacity': 0.9,
+        'line-dasharray': [2.2, 2],
+      },
+    })
+    map.addLayer({
+      id: 'shade-route-glow',
+      type: 'line',
+      source: 'shade-route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#268b68',
+        'line-width': 11,
+        'line-opacity': 0.15,
+        'line-blur': 6,
+      },
+    })
+    map.addLayer({
+      id: 'shade-route-line',
+      type: 'line',
+      source: 'shade-route',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#1f8061',
+        'line-width': 3.6,
+        'line-opacity': 0.96,
       },
     })
     map.addSource('route', { type: 'geojson', data: emptyCollection })
@@ -324,6 +491,7 @@ onMounted(() => {
       },
     })
     updateRoute()
+    updateShadeLayers()
   })
 
   map.on('click', 'poi-point', (event) => {
@@ -342,9 +510,15 @@ onMounted(() => {
 watch(() => props.pois, updatePois, { deep: true })
 watch(() => props.route, updateRoute, { deep: true })
 watch(() => props.priorRoutes, updateRoute, { deep: true })
+watch(
+  () => [props.route, props.baselineRoute, props.shadeAreas],
+  updateShadeLayers,
+  { deep: true },
+)
 
 onBeforeUnmount(() => {
   clearMarkers()
+  clearShadeMarkers()
   map?.remove()
   map = null
 })
@@ -352,6 +526,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="container" class="map-canvas" />
+  <div v-if="baselineRoute && shadeAreas" class="shade-map-legend">
+    <strong>日照阴凉对照</strong>
+    <span><i class="legend-line legend-line--base" />原最短路线</span>
+    <span><i class="legend-line legend-line--shade" />阴凉优先路线</span>
+    <span><i class="legend-area" />建筑阴影面积</span>
+  </div>
 </template>
 
 <style scoped>
@@ -359,6 +539,74 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   background: #eaf0ff;
+}
+
+.shade-map-legend {
+  position: absolute;
+  right: 24px;
+  bottom: 26px;
+  z-index: 3;
+  display: grid;
+  gap: 5px;
+  min-width: 148px;
+  padding: 10px 12px;
+  color: #33443d;
+  border: 1px solid rgba(46, 79, 66, 0.18);
+  border-radius: 10px;
+  background: rgba(249, 250, 247, 0.9);
+  box-shadow: 0 12px 30px rgba(28, 52, 42, 0.12);
+  backdrop-filter: blur(14px);
+  font-size: 9px;
+}
+
+.shade-map-legend strong {
+  margin-bottom: 2px;
+  color: #1f342b;
+  font-size: 10px;
+}
+
+.shade-map-legend span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.legend-line {
+  display: inline-block;
+  width: 20px;
+  height: 0;
+  border-top: 3px solid;
+}
+
+.legend-line--base {
+  border-color: #d6933e;
+  border-top-style: dashed;
+}
+
+.legend-line--shade {
+  border-color: #1f8061;
+}
+
+.legend-area {
+  display: inline-block;
+  width: 20px;
+  height: 9px;
+  border: 1px solid rgba(47, 79, 117, 0.62);
+  background: rgba(88, 117, 154, 0.36);
+}
+
+:global(.shade-area-marker) {
+  display: grid;
+  width: 17px;
+  height: 17px;
+  place-items: center;
+  color: #fff;
+  border: 1px solid rgba(232, 239, 255, 0.9);
+  border-radius: 50%;
+  background: rgba(77, 107, 254, 0.9);
+  box-shadow: 0 2px 7px rgba(41, 67, 157, 0.3);
+  font-size: 9px;
+  line-height: 1;
 }
 
 :global(.maplibregl-ctrl-bottom-left) {

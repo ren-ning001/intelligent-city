@@ -11,6 +11,7 @@ import {
   getAgentSessions,
   getHealth,
   optimizeRoute,
+  planShadeRoute,
   planRoute,
   searchPois,
   streamAgentChat,
@@ -29,12 +30,15 @@ import type {
   PoiSearchResult,
   RouteContext,
   RouteResult,
+  ShadePlanResult,
   WeightKind,
 } from './types'
 
 const WEST_LAKE = { latitude: 30.2525, longitude: 120.1552 }
 const health = ref<HealthStatus | null>(null)
 const route = ref<RouteResult | null>(null)
+const baselineRoute = ref<RouteResult | null>(null)
+const shadeResult = ref<ShadePlanResult | null>(null)
 const routeStopInfo = ref<GeocodeResult[]>([])
 const priorRoutes = ref<RouteResult[]>([])
 const pois = ref<PoiFeature[]>([])
@@ -116,6 +120,15 @@ function showToast(message: string) {
   }, 3600)
 }
 
+function clearShadeComparison() {
+  baselineRoute.value = null
+  shadeResult.value = null
+}
+
+function handleShadeToggle() {
+  clearShadeComparison()
+}
+
 async function searchPoisSafely(
   center: { latitude: number; longitude: number },
   categories: string[],
@@ -161,9 +174,12 @@ async function loadHealth() {
   } catch {
     health.value = null
   }
-  if (health.value?.data_warnings?.length) {
+  const visibleWarnings = (health.value?.data_warnings ?? []).filter(
+    (warning) => !warning.includes('离线包未就绪'),
+  )
+  if (visibleWarnings.length) {
     if (!dataWarningShown.value) {
-      showToast(health.value.data_warnings[0]!)
+      showToast(visibleWarnings[0]!)
       dataWarningShown.value = true
     }
   } else if (health.value?.data_ready) {
@@ -191,6 +207,9 @@ async function handlePlan(payload: {
   stayMinutesPerStop: number
   stayMinutes: number[]
   maxDurationMin: number | null
+  shadeEnabled: boolean
+  shadeLocalDatetime: string | null
+  maxDetourPercent: number
 }) {
   if (payload.points.length < 2) return
   planning.value = true
@@ -199,6 +218,7 @@ async function handlePlan(payload: {
   optimizeResult.value = null
   selectedAlgorithm.value = ''
   selectedPoi.value = null
+  clearShadeComparison()
   try {
     const start = payload.points[0]!
     const end = payload.points[payload.points.length - 1]!
@@ -212,18 +232,40 @@ async function handlePlan(payload: {
         / payload.points.length,
     }
     loadPoisInBackground(center, payload.categories)
-    const routeResult = await planRoute(start, end, waypoints, {
+    const routeOptions = {
       closedLoop: payload.closedLoop,
       weight: payload.weight,
       networkType: payload.networkType,
       stayMinutes: payload.stayMinutes.slice(1),
       stayMinutesPerStop: payload.stayMinutesPerStop,
       maxDurationMin: payload.maxDurationMin,
-    })
+    }
+    if (payload.shadeEnabled && payload.shadeLocalDatetime) {
+      try {
+        const result = await planShadeRoute(start, end, waypoints, {
+          ...routeOptions,
+          localDatetime: payload.shadeLocalDatetime,
+          maxDetourPercent: payload.maxDetourPercent,
+        })
+        shadeResult.value = result
+        baselineRoute.value = result.baseline_route
+        route.value = result.shaded_route
+        dataSource.value = `${dataSource.value || 'OSM'} · 日照 ${result.solar.local_datetime.slice(11, 16)}`
+      } catch (shadeError) {
+        clearShadeComparison()
+        route.value = await planRoute(start, end, waypoints, routeOptions)
+        showToast(
+          `阴凉计算失败，已保留原路线：${
+            shadeError instanceof Error ? shadeError.message : '未知错误'
+          }`,
+        )
+      }
+    } else {
+      route.value = await planRoute(start, end, waypoints, routeOptions)
+    }
     routeStopInfo.value = payload.closedLoop && payload.points.length > 1
       ? payload.points.slice(0, -1)
       : [...payload.points]
-    route.value = routeResult
   } catch (error) {
     showToast(error instanceof Error ? error.message : '路线规划失败')
   } finally {
@@ -241,11 +283,15 @@ async function handleOptimize(payload: {
   maxDurationMin: number | null
   weight: WeightKind
   closedLoop: boolean
+  shadeEnabled: boolean
+  shadeLocalDatetime: string | null
+  maxDetourPercent: number
 }) {
   if (payload.attractions.length < 2) return
   resetPoiState()
   optimizing.value = true
   selectedPoi.value = null
+  clearShadeComparison()
   try {
     const points = [payload.start, ...payload.attractions]
     const center = {
@@ -280,6 +326,44 @@ async function handleOptimize(payload: {
         preferred,
       )
       route.value = preferred.route
+      if (payload.shadeEnabled && payload.shadeLocalDatetime) {
+        try {
+          const orderedPoints = preferred.route.visited_points
+          const orderedStart = orderedPoints[0] ?? payload.start
+          const orderedAttractions = orderedPoints.slice(1)
+          const orderedEnd = payload.closedLoop
+            ? orderedStart
+            : orderedAttractions[orderedAttractions.length - 1] ?? orderedStart
+          const orderedWaypoints = payload.closedLoop
+            ? orderedAttractions
+            : orderedAttractions.slice(0, -1)
+          const shade = await planShadeRoute(
+            orderedStart,
+            orderedEnd,
+            orderedWaypoints,
+            {
+              weight: payload.weight,
+              closedLoop: payload.closedLoop,
+              networkType: payload.networkType,
+              stayMinutes: preferred.route.stay_minutes_by_stop ?? [],
+              stayMinutesPerStop: payload.stayMinutesPerStop,
+              maxDurationMin: payload.maxDurationMin,
+              localDatetime: payload.shadeLocalDatetime,
+              maxDetourPercent: payload.maxDetourPercent,
+            },
+          )
+          shadeResult.value = shade
+          baselineRoute.value = shade.baseline_route
+          route.value = shade.shaded_route
+        } catch (shadeError) {
+          clearShadeComparison()
+          showToast(
+            `阴凉计算失败，已保留优化后的原路线：${
+              shadeError instanceof Error ? shadeError.message : '未知错误'
+            }`,
+          )
+        }
+      }
     }
   } catch (error) {
     showToast(error instanceof Error ? error.message : '顺序优化失败')
@@ -297,12 +381,16 @@ async function handleReplan(payload: {
   weight: WeightKind
   closedLoop: boolean
   networkType: NetworkType
+  shadeEnabled: boolean
+  shadeLocalDatetime: string | null
+  maxDetourPercent: number
 }) {
   if (payload.points.length < 2) return
   resetPoiState()
   const previous = route.value
   planning.value = true
   selectedPoi.value = null
+  clearShadeComparison()
   try {
     const first = payload.points[0]!
     const last = payload.points[payload.points.length - 1]!
@@ -325,21 +413,42 @@ async function handleReplan(payload: {
         / payload.points.length,
     }
     loadPoisInBackground(center, payload.categories)
-    const routeResult = await planRoute(start, end, waypoints, {
+    const routeOptions = {
       weight: payload.weight,
       closedLoop: payload.closedLoop,
       networkType: payload.networkType,
       stayMinutesPerStop: payload.stayMinutesPerStop,
       stayMinutes,
       maxDurationMin: payload.maxDurationMin,
-    })
+    }
+    if (payload.shadeEnabled && payload.shadeLocalDatetime) {
+      try {
+        const shade = await planShadeRoute(start, end, waypoints, {
+          ...routeOptions,
+          localDatetime: payload.shadeLocalDatetime,
+          maxDetourPercent: payload.maxDetourPercent,
+        })
+        shadeResult.value = shade
+        baselineRoute.value = shade.baseline_route
+        route.value = shade.shaded_route
+      } catch (shadeError) {
+        clearShadeComparison()
+        route.value = await planRoute(start, end, waypoints, routeOptions)
+        showToast(
+          `阴凉计算失败，已保留原路线：${
+            shadeError instanceof Error ? shadeError.message : '未知错误'
+          }`,
+        )
+      }
+    } else {
+      route.value = await planRoute(start, end, waypoints, routeOptions)
+    }
     optimizeResult.value = null
     selectedAlgorithm.value = ''
     if (previous) {
       priorRoutes.value = [...priorRoutes.value, previous].slice(-5)
     }
     routeStopInfo.value = [...payload.points]
-    route.value = routeResult
   } catch (error) {
     showToast(error instanceof Error ? error.message : '仅保留地点规划失败')
   } finally {
@@ -351,6 +460,7 @@ function handleSelectAlgorithm(algorithm: AlgorithmName) {
   const selected = optimizeResult.value?.algorithms.find((item) => item.algorithm === algorithm)
   if (!selected) return
   priorRoutes.value = []
+  clearShadeComparison()
   selectedAlgorithm.value = algorithm
   routeStopInfo.value = orderedRouteStopInfo(
     selected.route.visited_points,
@@ -382,6 +492,7 @@ function createNewConversation() {
   messages.value = [{ ...welcomeMessage, id: `welcome-${crypto.randomUUID()}` }]
   agentSteps.value = []
   route.value = null
+  clearShadeComparison()
   routeStopInfo.value = []
   priorRoutes.value = []
   optimizeResult.value = null
@@ -406,6 +517,7 @@ async function selectConversation(selectedSessionId: string, force = false) {
     if (!messages.value.length) messages.value = [{ ...welcomeMessage }]
     agentSteps.value = history.traces
     route.value = history.route ?? null
+    clearShadeComparison()
     routeStopInfo.value = [...(history.route_stops ?? [])]
     priorRoutes.value = []
     optimizeResult.value = null
@@ -538,6 +650,7 @@ async function handleAgentMessage(message: string) {
           optimizeResult.value = null
           selectedAlgorithm.value = ''
           dataSource.value = 'Agent · OSM真实路网'
+          clearShadeComparison()
         }
         if (response.poi_result) {
           pois.value = response.poi_result.pois
@@ -597,6 +710,8 @@ onUnmounted(() => {
   <main class="app-shell">
     <MapCanvas
       :route="route"
+      :baseline-route="baselineRoute"
+      :shade-areas="shadeResult?.shade_areas ?? null"
       :prior-routes="priorRoutes"
       :pois="pois"
       @select-poi="selectedPoi = $event"
@@ -649,11 +764,13 @@ onUnmounted(() => {
         :data-source="dataSource"
         :comparison="optimizeResult"
         :selected-algorithm="selectedAlgorithm"
+        :shade-result="shadeResult"
         :demo-only="demoOnly"
         @plan="handlePlan"
         @optimize="handleOptimize"
         @replan="handleReplan"
         @select-algorithm="handleSelectAlgorithm"
+        @shade-toggle="handleShadeToggle"
       />
     </FloatingPanel>
 

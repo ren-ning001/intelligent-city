@@ -12,6 +12,7 @@ import type {
   PoiSearchResult,
   RouteContext,
   RouteResult,
+  ShadePlanResult,
   WeightKind,
 } from '../types'
 
@@ -131,6 +132,37 @@ export const planRoute = (
       stay_minutes_per_stop: options.stayMinutesPerStop ?? 0,
       max_duration_min: options.maxDurationMin ?? null,
       search_radius_m: options.searchRadiusM ?? 5000,
+    }),
+  })
+
+export interface ShadePlanOptions extends PlanOptions {
+  localDatetime: string
+  maxDetourPercent?: number
+  sampleIntervalM?: number
+}
+
+export const planShadeRoute = (
+  start: Coordinate,
+  end: Coordinate,
+  waypoints: Coordinate[] = [],
+  options: ShadePlanOptions,
+) =>
+  request<ShadePlanResult>('/api/routes/shade/plan', {
+    method: 'POST',
+    body: JSON.stringify({
+      start,
+      end,
+      waypoints,
+      network_type: options.networkType ?? 'walk',
+      weight: options.weight ?? 'length',
+      stay_minutes: options.stayMinutes ?? null,
+      closed_loop: options.closedLoop ?? false,
+      stay_minutes_per_stop: options.stayMinutesPerStop ?? 0,
+      max_duration_min: options.maxDurationMin ?? null,
+      search_radius_m: options.searchRadiusM ?? 5000,
+      local_datetime: options.localDatetime,
+      max_detour_percent: options.maxDetourPercent ?? 20,
+      sample_interval_m: options.sampleIntervalM ?? 12,
     }),
   })
 

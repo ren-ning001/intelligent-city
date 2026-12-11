@@ -296,3 +296,49 @@ export interface OptimizeResult {
   }
   algorithms: OrderAlgorithmResult[]
 }
+
+export interface ShadeRouteMetrics {
+  distance_m: number
+  duration_min: number
+  shade_coverage_percent: number
+  shaded_distance_m: number
+  sunlit_distance_m: number
+}
+
+export interface ShadePlanResult {
+  baseline_route: RouteResult
+  shaded_route: RouteResult
+  shade_areas: {
+    type: 'FeatureCollection'
+    features: Array<{
+      type: 'Feature'
+      properties: {
+        kind: string
+        height_m?: number
+      }
+      geometry: {
+        type: 'Polygon' | 'MultiPolygon'
+        coordinates: number[][][] | number[][][][]
+      }
+    }>
+  }
+  solar: {
+    local_datetime: string
+    timezone: string
+    altitude_deg: number
+    azimuth_deg: number
+    is_daylight: boolean
+  }
+  baseline_metrics: ShadeRouteMetrics
+  shaded_metrics: ShadeRouteMetrics
+  distance_delta_m: number
+  distance_delta_percent: number
+  duration_delta_min: number
+  max_detour_percent: number
+  selected_penalty: number
+  building_count: number
+  shade_polygon_count: number
+  source: 'demo-cache' | 'offline-pbf' | 'openstreetmap' | 'cache'
+  warnings: string[]
+  attribution: string
+}

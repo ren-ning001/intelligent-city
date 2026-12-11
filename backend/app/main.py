@@ -38,6 +38,7 @@ from .models import (
 from .order_optimizer import optimize_open_tour
 from .osm_service import get_osm_service
 from .scenic_metadata import scenic_spot_catalog
+from .shade_api import router as shade_router
 
 
 settings = get_settings()
@@ -62,6 +63,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(shade_router)
 
 
 def _bad_request(error: Exception) -> HTTPException:

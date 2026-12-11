@@ -10,6 +10,7 @@ import {
   MapPinned,
   RotateCcw,
   Sparkles,
+  SunMedium,
   Copy,
   X,
 } from 'lucide-vue-next'
@@ -21,6 +22,7 @@ import type {
   OptimizeResult,
   PoiFeature,
   RouteResult,
+  ShadePlanResult,
   WeightKind,
 } from '../types'
 import {
@@ -35,6 +37,12 @@ import LocationSearchInput from './LocationSearchInput.vue'
 
 type PlannerMode = 'endpoints' | 'places'
 
+interface ShadeRequestOptions {
+  shadeEnabled: boolean
+  shadeLocalDatetime: string | null
+  maxDetourPercent: number
+}
+
 const props = defineProps<{
   loading: boolean
   optimizing?: boolean
@@ -46,6 +54,7 @@ const props = defineProps<{
   comparison?: OptimizeResult | null
   selectedAlgorithm?: AlgorithmName | ''
   demoOnly?: boolean
+  shadeResult?: ShadePlanResult | null
 }>()
 
 const emit = defineEmits<{
@@ -58,7 +67,7 @@ const emit = defineEmits<{
     stayMinutesPerStop: number
     stayMinutes: number[]
     maxDurationMin: number | null
-  }]
+  } & ShadeRequestOptions]
   optimize: [payload: {
     start: GeocodeResult
     attractions: GeocodeResult[]
@@ -69,7 +78,7 @@ const emit = defineEmits<{
     stayMinutesPerStop: number
     stayMinutes: number[]
     maxDurationMin: number | null
-  }]
+  } & ShadeRequestOptions]
   replan: [payload: {
     points: GeocodeResult[]
     categories: string[]
@@ -79,8 +88,9 @@ const emit = defineEmits<{
     stayMinutesPerStop: number
     stayMinutes: number[]
     maxDurationMin: number | null
-  }]
+  } & ShadeRequestOptions]
   selectAlgorithm: [algorithm: AlgorithmName]
+  shadeToggle: [enabled: boolean]
 }>()
 
 const mode = ref<PlannerMode>('endpoints')
@@ -98,6 +108,8 @@ interface RemovalStop {
 const weight = ref<WeightKind>('length')
 const networkType = ref<NetworkType>('walk')
 const stayMinutes = ref(0)
+const shadeEnabled = ref(false)
+const maxShadeDetour = ref(20)
 const stayOverrides = ref<Record<string, number>>({})
 const maxDurationInput = ref('')
 const storedVisitDate = window.localStorage.getItem('zyourroad.visit-date')
@@ -117,6 +129,21 @@ const startKey = ref(0)
 const endKey = ref(0)
 const waypointKey = ref(0)
 const placeKey = ref(0)
+
+function shadeRequestOptions(): ShadeRequestOptions {
+  return {
+    shadeEnabled: shadeEnabled.value,
+    shadeLocalDatetime: shadeEnabled.value
+      ? `${visitDate.value}T${visitStart.value}:00`
+      : null,
+    maxDetourPercent: maxShadeDetour.value,
+  }
+}
+
+function toggleShadeMode() {
+  shadeEnabled.value = !shadeEnabled.value
+  emit('shadeToggle', shadeEnabled.value)
+}
 
 const categoryOptions = [
   { value: 'attraction', label: '景点' },
@@ -677,6 +704,7 @@ function applyRemoval() {
         : effectiveStay(point),
     ),
     maxDurationMin: maxDuration.value,
+    ...shadeRequestOptions(),
   })
   // If the request fails, the route watcher never consumes the flag. Clear it
   // later so a future external plan does not skip rebuilding the base list.
@@ -958,6 +986,7 @@ function submitOptimize() {
     maxDurationMin: maxDuration.value,
     closedLoop,
     networkType: networkType.value,
+    ...shadeRequestOptions(),
   })
 }
 
@@ -980,6 +1009,7 @@ function submit() {
     networkType: networkType.value,
     weight: weight.value,
     closedLoop: mode.value === 'places' && returnToStart.value,
+    ...shadeRequestOptions(),
   })
 }
 
@@ -1213,6 +1243,41 @@ defineExpose({ addPoi, routeNames: exposedRouteNames })
             : '按路网长度最短选择路径；预计时间由同一路径的道路等级估速得到。'
         }}
       </p>
+    </div>
+
+    <div class="shade-section" :class="{ active: shadeEnabled }">
+      <button
+        class="shade-toggle"
+        type="button"
+        :aria-pressed="shadeEnabled"
+        @click="toggleShadeMode"
+      >
+        <span class="shade-toggle__icon">
+          <SunMedium :size="17" />
+        </span>
+        <span class="shade-toggle__copy">
+          <strong>阴凉优先</strong>
+          <small>开启后同时显示原路线与建筑阴影较多的路线</small>
+        </span>
+        <span class="shade-switch"><i /></span>
+      </button>
+      <div v-if="shadeEnabled" class="shade-options">
+        <label>
+          <span>允许额外绕行</span>
+          <strong>{{ maxShadeDetour }}%</strong>
+          <input
+            v-model.number="maxShadeDetour"
+            type="range"
+            min="0"
+            max="50"
+            step="5"
+          />
+        </label>
+        <p class="optimize-hint">
+          使用上方游览日期与开始时间计算太阳位置。开启后地图同时显示
+          原路线（琥珀色虚线）和阴凉优先路线（绿色实线）。
+        </p>
+      </div>
     </div>
 
     <div class="weight-section">
@@ -1451,6 +1516,46 @@ defineExpose({ addPoi, routeNames: exposedRouteNames })
         <span>周边POI</span>
         <strong>{{ poiCount ?? '—' }}</strong>
       </div>
+    </div>
+
+    <div v-if="shadeResult" class="shade-summary">
+      <div class="shade-summary__head">
+        <span><SunMedium :size="14" /> 阴凉路线对照</span>
+        <small>
+          太阳高度 {{ shadeResult.solar.altitude_deg.toFixed(1) }}° ·
+          方位 {{ shadeResult.solar.azimuth_deg.toFixed(0) }}°
+        </small>
+      </div>
+      <div class="shade-summary__rows">
+        <div>
+          <i class="shade-dot shade-dot--base" />
+          <span>原路线</span>
+          <strong>{{ (shadeResult.baseline_metrics.distance_m / 1000).toFixed(2) }} km</strong>
+          <small>{{ shadeResult.baseline_metrics.shade_coverage_percent.toFixed(1) }}% 阴凉</small>
+        </div>
+        <div>
+          <i class="shade-dot shade-dot--cool" />
+          <span>阴凉优先</span>
+          <strong>{{ (shadeResult.shaded_metrics.distance_m / 1000).toFixed(2) }} km</strong>
+          <small>{{ shadeResult.shaded_metrics.shade_coverage_percent.toFixed(1) }}% 阴凉</small>
+        </div>
+      </div>
+      <p class="optimize-hint">
+        额外绕行 {{ shadeResult.distance_delta_m >= 0 ? '+' : '' }}{{
+          (shadeResult.distance_delta_m / 1000).toFixed(2)
+        }} km（{{ shadeResult.distance_delta_percent >= 0 ? '+' : '' }}{{
+          shadeResult.distance_delta_percent.toFixed(1)
+        }}%），阴凉覆盖率提升
+        {{
+          (
+            shadeResult.shaded_metrics.shade_coverage_percent
+            - shadeResult.baseline_metrics.shade_coverage_percent
+          ).toFixed(1)
+        }} 个百分点。
+      </p>
+      <p v-if="shadeResult.warnings.length" class="shade-warning">
+        {{ shadeResult.warnings[0] }}
+      </p>
     </div>
 
     <div v-if="scheduleRows.length" class="schedule-section">
@@ -1915,6 +2020,117 @@ h1 {
 }
 
 .weight-section { margin-top: 14px; }
+
+.shade-section {
+  margin-top: 14px;
+  padding: 10px;
+  border: 1px solid rgba(77, 107, 254, 0.16);
+  border-radius: 12px;
+  background: rgba(77, 107, 254, 0.045);
+}
+
+.shade-section.active {
+  border-color: rgba(77, 107, 254, 0.34);
+  background: rgba(77, 107, 254, 0.075);
+}
+
+.shade-toggle {
+  display: grid;
+  width: 100%;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  color: #243d35;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.shade-toggle__icon {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  color: #4d6bfe;
+  border-radius: 9px;
+  background: rgba(77, 107, 254, 0.12);
+}
+
+.shade-toggle__copy {
+  display: grid;
+  gap: 2px;
+}
+
+.shade-toggle__copy strong {
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.shade-toggle__copy small {
+  color: rgba(40, 62, 54, 0.58);
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.shade-switch {
+  position: relative;
+  width: 31px;
+  height: 18px;
+  border: 1px solid rgba(77, 107, 254, 0.2);
+  border-radius: 999px;
+  background: rgba(77, 107, 254, 0.12);
+  transition: 180ms ease;
+}
+
+.shade-switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(27, 48, 39, 0.24);
+  transition: 180ms ease;
+}
+
+.shade-toggle[aria-pressed='true'] .shade-switch {
+  border-color: #4d6bfe;
+  background: #4d6bfe;
+}
+
+.shade-toggle[aria-pressed='true'] .shade-switch i {
+  transform: translateX(13px);
+}
+
+.shade-options {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(77, 107, 254, 0.12);
+}
+
+.shade-options label {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 4px 8px;
+  color: rgba(40, 62, 54, 0.64);
+  font-size: 9px;
+}
+
+.shade-options label strong {
+  color: #3558d6;
+  font-size: 10px;
+}
+
+.shade-options input[type='range'] {
+  width: 100%;
+  grid-column: 1 / -1;
+  accent-color: #4d6bfe;
+}
 
 .weight-toggle {
   display: grid;
@@ -2382,6 +2598,80 @@ h1 {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
   margin-top: 13px;
+}
+
+.shade-summary {
+  margin-top: 12px;
+  padding: 11px;
+  border: 1px solid rgba(38, 139, 104, 0.2);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(38, 139, 104, 0.07), rgba(255, 255, 255, 0.52));
+}
+
+.shade-summary__head,
+.shade-summary__rows > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.shade-summary__head {
+  justify-content: space-between;
+  color: #1f6d54;
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.shade-summary__head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.shade-summary__head small {
+  color: rgba(41, 71, 60, 0.54);
+  font-size: 8px;
+  font-weight: 500;
+}
+
+.shade-summary__rows {
+  display: grid;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.shade-summary__rows > div {
+  display: grid;
+  grid-template-columns: 7px 1fr auto auto;
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.5);
+  font-size: 9px;
+}
+
+.shade-summary__rows strong {
+  color: #243d35;
+  font-size: 10px;
+}
+
+.shade-summary__rows small {
+  color: rgba(39, 65, 55, 0.56);
+}
+
+.shade-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.shade-dot--base { background: #d6933e; }
+.shade-dot--cool { background: #268b68; }
+
+.shade-warning {
+  margin: 7px 0 0;
+  color: #925f27;
+  font-size: 8px;
+  line-height: 1.45;
 }
 
 .metric-card {
